@@ -2886,7 +2886,7 @@ PUSH_PLAIN_OPTS = ("-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose")
 
 
 def plain_push_to_origin(command, cwd):
-    """True for `git push [-u|-q|-v] origin [<branch>|HEAD|HEAD:<branch>|<branch>:<branch>]` of the current branch,
+    """True for `git push [-u|-q|-v] origin HEAD:<branch>` (or <branch>:<branch>) of the current branch,
     one command with no -c, env prefix or other remote: the only push whose target the guard's proof looked at."""
     if not is_simple(command):
         return False
@@ -2902,9 +2902,14 @@ def plain_push_to_origin(command, cwd):
     branch = git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=cwd, check=False, timeout=5).stdout.strip()
     if not branch:
         return False
-    if len(rest) == 1:
-        return True
-    return rest[1] in (branch, "HEAD", "HEAD:" + branch, "HEAD:refs/heads/" + branch, branch + ":" + branch, branch + ":refs/heads/" + branch)
+    if len(rest) != 2:
+        return False  # a bare `git push origin` goes wherever remote.origin.push or push.default say
+    mirror = git(["config", "--get-regexp", r"^remote\.origin\.mirror$"], cwd=cwd, check=False, timeout=5)
+    if mirror.stdout.strip():
+        return False
+    # Only an explicit destination: it overrides remote.origin.push and push.default, so the push lands on the
+    # very branch the proof read with ls-remote.
+    return rest[1] in ("HEAD:" + branch, "HEAD:refs/heads/" + branch, branch + ":" + branch, branch + ":refs/heads/" + branch)
 
 
 def out_of_lane(cwd, session, lanes, push_command=None):

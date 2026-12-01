@@ -857,7 +857,8 @@ class Guard(World):
     def test_a_main_merge_of_a_branch_that_already_held_another_lanes_file_may_be_pushed(self):
         self.mixed_branch_on_the_remote()
         self.assertEqual(self.fb("alpha", "check-diff", check=False).returncode, 0)
-        self.assertEqual(self.guard("Bash", {"command": "git push origin fb/mixed"}), "")
+        self.assertEqual(self.guard("Bash", {"command": "git push origin HEAD:fb/mixed"}), "")
+        self.assertIn("deny", self.guard("Bash", {"command": "git push origin fb/mixed"}))  # no explicit destination
 
     def test_changing_the_other_lanes_file_on_that_branch_is_still_refused(self):
         self.mixed_branch_on_the_remote()
@@ -928,7 +929,7 @@ class Guard(World):
         self.mixed_branch_on_the_remote()
         self.assertEqual(self.guard("Bash", {"command": "git push -u origin HEAD:fb/mixed"}), "")
         for command in ("git push %s fb/mixed" % self.remote, "git -c remote.origin.pushurl=x push origin fb/mixed",
-                        "GIT_CONFIG_COUNT=1 git push origin fb/mixed", "git push origin HEAD:fb/other", "git push origin fb/mixed && true"):
+                        "GIT_CONFIG_COUNT=1 git push origin fb/mixed", "git push origin HEAD:fb/other", "git push origin fb/mixed:fb/mixed && true", "git push origin"):
             self.assertIn("deny", self.guard("Bash", {"command": command}), command)
 
     def test_a_second_origin_url_gets_no_pass(self):
@@ -936,7 +937,7 @@ class Guard(World):
         decoy = os.path.join(self.root, "decoy.git")
         sh(["git", "clone", "-q", "--bare", self.remote, decoy])
         sh(["git", "config", "--add", "remote.origin.url", decoy], cwd=self.repo)
-        self.assertIn("deny", self.guard("Bash", {"command": "git push origin fb/mixed"}))
+        self.assertIn("deny", self.guard("Bash", {"command": "git push origin HEAD:fb/mixed"}))
 
     def test_a_rewritten_branch_gets_no_pass(self):
         self.mixed_branch_on_the_remote()
