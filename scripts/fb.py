@@ -24,15 +24,21 @@ Layout of the bus:
   runs/<run>/STOP                 any content: stop this run
   runs/<run>/claims/<lane>.json   which account holds a lane
   runs/<run>/beats/<lane>.json    heartbeat and lane status
+  runs/<run>/alive/<lane>.json    a local lane's listener saying its session is still working
   runs/<run>/handoffs/<lane>.md   rolling handoff, what a replacement account starts from
   runs/<run>/conductor.json       lease on the cross-account orchestrator role
   runs/<run>/main.json            the base branch's last known check state
   runs/<run>/freed/<lane>.json    which accounts lost this lane to going quiet, and when
+  runs/<run>/desk.json            which account and computer hold the session a person talks to
+  accounts/<account>.json         when this account ran out of usage, and when its limit said it resets
   runs/<run>/msgs/<id>.json       messages between lanes, the conductor and the human
+  runs/<run>/stuck/<pr>.json      a PR a lane handed to the fixer lane: who hit it, why, who took it, how it ended
+  runs/<run>/fixer.json           the account the fixer lane is kept for
 
 See docs/protocol.md. Everything is a subcommand: fb.py --help.
 """
 import argparse
+import base64
 import datetime
 import glob as globlib
 import hashlib
@@ -43,6 +49,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -75,7 +82,7 @@ if WINDOWS:
 NO_WINDOW = {"creationflags": 0x08000000} if WINDOWS else {}  # pythonw has no console, so each child would open its own
 DETACHED = {"creationflags": 0x08000200} if WINDOWS else {"start_new_session": True}  # adds CREATE_NEW_PROCESS_GROUP
 
-VERSION = "0.1.10"
+VERSION = "0.2.0"
 BUS_BRANCH = os.environ.get("FB_BUS_BRANCH", "fast-builder/bus")
 FORMAT = 1
 HOME_DIR = os.environ.get("FB_HOME") or os.path.join(os.path.expanduser("~"), ".config", "fast-builder")
@@ -166,6 +173,49 @@ MAIN_GREEN = ("success", "neutral", "skipped")
 MAIN_VERDICT = MAIN_RED + ("success",)  # what can replace an earlier row of a check. A skip says nothing about the code
 CHECK_UNDERWAY = ("queued", "in_progress", "waiting", "requested", "pending")
 OVERFLOW_HOURS = 1  # a lane finishing closer to the deadline than this is not worth finding more work for
+STOPPED_OFFERS = 3  # how often a lane that stopped itself on a running run is put back on offer before a person is told
+STOPPED_FILE = "stopped.json"  # how often each lane that stopped itself on a running run was put back on offer
+FINAL_CHECK_SINCE = (0, 1, 14)  # runs published from this version on close only after a final check of the product
+FINAL_FILE = "final.json"  # the final check, recorded: who checked the product against the plan, and when
+FINAL_ASKED_FILE = "final-asked.json"  # the steward was reopened to make that check, once until a lane is reopened
+DRY_MAX_DAYS = 8  # the furthest ahead a limit's own reset time is believed: a weekly limit is the longest there is
+RESTART_BACKOFF_SECONDS = 60  # doubled for each restart in a row after the first: a network blip outlasts a minute
+SPREAD_MINUTES = 10  # how long a freed lane waits for an account with no lane before one with a lane may take it
+DEFAULT_LANE_CAP = 2  # lanes one account may hold in a run, unless the job says otherwise
+# CI backpressure (2026-11-20: ~2,000 queued runs on 12 slots, 100+ open PRs per repo, merges at zero). While the repo
+# has more queued workflow runs than this, a listener starts no new building lane: more PRs only lengthen the queue.
+# The fixer lane still starts, since it lands what is already open. FB_CI_BACKLOG_MAX=0 turns the check off.
+CI_BACKLOG_MAX = int(os.environ.get("FB_CI_BACKLOG_MAX", "300") or 0)
+FIXER = "fixer"  # the lane publish adds to every run: it takes over the PRs other lanes get stuck on
+FIXER_FILE = "fixer.json"  # the account the fixer lane is kept for, so stuck work stays with one account
+FIXER_KEEP_MINUTES = 15  # how long the fixer lane, back on offer, waits for its own account before any account may take it
+FIXER_PINNED_MINUTES = 60  # the same for the account the job named: longer, but never for good
+STUCK_LABEL = "fb:stuck"
+STUCK_MARK = "<!-- fast-builder:stuck "
+STUCK_KINDS = ("ci", "review", "conflict", "question", "other")
+STUCK_OPEN = ("waiting", "taken")
+STUCK_OUTCOMES = ("merged", "returned", "closed")
+STUCK_MAX_FILES = 300  # a PR wider than this is no slice to hand over
+STUCK_REASON_LEN = 500
+ON_HOLD = "-"  # what a waiting stuck PR's files are lent to: no lane, so nobody edits them until the fixer takes the PR
+LISTENER_BEAT_SECONDS = 600
+LISTENER_LIVE_MINUTES = 30  # a listener heard from this recently counts as one that could take a lane
+VOUCH_AFTER_MINUTES = 10  # a lane's own beat this old, and its listener speaks for it if its process is working
+VOUCH_SECONDS = 300
+VOUCH_ACTIVE_MINUTES = 15  # what working means: its transcript, log or git written this recently
+VOUCH_MAX_MINUTES = 240  # a lead that has not beaten for this long is freed whatever its listener says
+LOG_TAIL_BYTES = 65536
+DEFAULT_MAX_LOCAL_LANES = 2  # live local lanes per OS user, across repos
+LOAD_PER_CPU = 2.0  # no new local lane while the 5-minute load is over this per core: git starts timing out past it
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+# What the CLI prints when an account is out, as a whole line of its own: "You've hit your weekly limit · resets Nov 4 at
+# 3pm (America/Los_Angeles)", or the older "Claude usage limit reached. Your limit will reset at 3pm (America/Los_Angeles)."
+# Only that form: a lead's own summary saying "callers who hit your API limit get a 429" is no limit of this account's.
+LIMIT_RE = re.compile(r"(?im)^[ \t]*(?:(?:you've|you have)\s+hit\s+your\s+(?P<kind>[a-z0-9 -]{0,24}?)\s*limit|claude(?:\s+ai)?\s+usage\s+limit\s+reached)"
+                      r"(?P<rest>\s*[·.|-]\s*(?:(?:your\s+limit\s+will\s+)?resets?\b|(?:contact|ask)\s+your\s+admin\b)[^\n]{0,120})?[ \t.]*$")
+RESET_RE = re.compile(r"(?i)\bresets?(?:\s+at)?\s+(?:(?P<mon>%s)[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?(?:\s+at)?\s+)?(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<half>am|pm)?\b"
+                      r"(?:\s*\((?P<tz>[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2})\))?" % "|".join(MONTHS))
+SAID_RE = re.compile(r"^[a-z0-9 -]{1,40}\Z")
 
 
 class FbError(Exception):
@@ -396,7 +446,28 @@ def owner_of(path, lanes):
 
 
 def may_touch(path, lane, lanes):
-    return matches(path, lanes.get("shared_ok", [])) or owner_of(path, lanes) == lane
+    """Shared files are anyone's. A file a stuck PR lent to the fixer lane is the fixer's alone until the PR is resolved,
+    and its own lane's again after. Everything else is its owner's."""
+    if matches(path, lanes.get("shared_ok", [])):
+        return True
+    lent = loan_of(path, lanes)
+    if lent:
+        return lent == lane
+    return owner_of(path, lanes) == lane
+
+
+def loan_of(path, lanes):
+    """The lane a path is lent to, if any. Without regard to case: on macOS and Windows CHARGE.ts is charge.ts."""
+    loans = lanes.get("loans")
+    if not isinstance(loans, dict):
+        return None
+    key = path.casefold()
+    return next((v for k, v in loans.items() if isinstance(k, str) and isinstance(v, str) and k.casefold() == key), None)
+
+
+def holder_of(path, lanes):
+    """Who may edit a path now, for the guard to name: the fixer while it holds the path on loan, else its owner."""
+    return loan_of(path, lanes) or owner_of(path, lanes)
 
 
 def allocate_digits(count):
@@ -605,7 +676,11 @@ def lanes_of(bus, run):
     doc = bus.json("runs/%s/lanes.json" % run)
     rows = doc.get("lanes") if isinstance(doc, dict) else None
     good = [l for l in rows if isinstance(l, dict) and isinstance(l.get("name"), str)] if isinstance(rows, list) else []
-    return dict(doc, lanes=good) if good else {"lanes": []}
+    if not good:
+        return {"lanes": []}
+    out = dict(doc, lanes=good)
+    out.pop("loans", None)  # loans come from the stuck records alone, never from what lanes.json says
+    return out
 
 
 def lane_names(bus, run):
@@ -621,10 +696,13 @@ def lane_table(bus, run):
     for name in lane_names(bus, run):
         claim = bus.doc("runs/%s/claims/%s.json" % (run, name))
         beat = beat_of(bus, run, name)
+        alive = bus.doc("runs/%s/alive/%s.json" % (run, name))
+        vouched = claim.get("session") and alive.get("session") == claim.get("session") and alive.get("account") == claim.get("account")
         rows.append({
             "lane": name, "account": claim.get("account") if claim else None, "status": beat.get("status", "open" if not claim else "claimed"),
             "beat": beat.get("at"), "beat_age_min": None if not beat.get("at") else round(age_minutes(beat["at"]), 1),
             "note": str(beat.get("note", "")), "where": claim.get("where") if claim else None, "open": claim.get("open") if claim else None,
+            "alive_min": round(age_minutes(alive.get("at")), 1) if vouched and alive.get("at") else None,
         })
     return rows
 
@@ -697,6 +775,108 @@ def cooling(bus, run, lane, account):
     return abs(age_minutes(at)) < COOLDOWN_MINUTES
 
 
+def dry_until(doc):
+    """The reset time the account's own limit gave, if it is believable: still ahead, and no further than the longest
+    limit runs. Without one, the cooldown is all there is to go on."""
+    try:
+        until = parse_iso(doc.get("until"))
+    except (TypeError, ValueError):
+        return None
+    return doc["until"] if 0 < (until - utcnow()).total_seconds() <= DRY_MAX_DAYS * 86400 else None
+
+
+def out_of_usage(bus, account):
+    """When this account ran out of usage, if that still counts: until the reset time its limit gave, or else for the same
+    cooldown as a lost lane. A time far ahead of the clock cannot lock an account out for long."""
+    doc = bus.doc("accounts/%s.json" % account) if NAME_RE.match(str(account)) else {}
+    at = doc.get("out_of_usage")
+    if not at:
+        return None
+    return at if dry_until(doc) or abs(age_minutes(at)) < COOLDOWN_MINUTES else None
+
+
+def back_in(bus, account):
+    """When an account out of usage gets lanes again, as a person reads it."""
+    doc = bus.doc("accounts/%s.json" % account)
+    if dry_until(doc):
+        return "until %s" % doc["until"]
+    try:
+        return "until about %s" % (parse_iso(doc.get("out_of_usage")) + datetime.timedelta(minutes=COOLDOWN_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return "for now"
+
+
+def reset_time(found, now=None):
+    """The UTC time a limit's "resets 3pm (America/Los_Angeles)" means: that day if a date is given, else the next time the
+    clock shows it. Python 3.8 has no zoneinfo, and the name may be unknown, so this computer's zone stands in: the
+    CLI that printed it runs here. None for anything that does not read as a time ahead within the longest limit."""
+    now = now or utcnow()
+    zone = None
+    if found.group("tz"):
+        try:
+            import zoneinfo
+            zone = zoneinfo.ZoneInfo(found.group("tz"))
+        except Exception:
+            zone = None
+    here = now.astimezone(zone) if zone else now.astimezone()
+    hour, minute, half = int(found.group("hour")), int(found.group("min") or 0), (found.group("half") or "").lower()
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    if hour > 23 or minute > 59:
+        return None
+    tz = zone or here.tzinfo
+    try:
+        if found.group("mon"):
+            at = datetime.datetime(here.year, MONTHS.index(found.group("mon")[:3].lower()) + 1, int(found.group("day")), hour, minute, tzinfo=tz)
+            if at < here - datetime.timedelta(days=180):  # December's message read in January
+                at = at.replace(year=here.year + 1)
+        else:
+            at = datetime.datetime(here.year, here.month, here.day, hour, minute, tzinfo=tz)
+            if here - datetime.timedelta(hours=1) < at <= here:
+                return None  # read just after it passed: likely today's, already over, and not tomorrow's
+            if at <= here:
+                day = here.date() + datetime.timedelta(days=1)
+                at = datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
+    except ValueError:
+        return None
+    at = at.astimezone(datetime.timezone.utc)
+    if not 0 < (at - now).total_seconds() <= DRY_MAX_DAYS * 86400:
+        return None
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def usage_limit(text, now=None):
+    """The last thing in text saying the account is out of usage, as {"said": "weekly limit", "until": ISO or None}, or
+    None if it says no such thing."""
+    found = None
+    for found in LIMIT_RE.finditer(text or ""):
+        pass
+    if not found:
+        return None
+    kind = " ".join((found.group("kind") or "usage").lower().split())
+    reset = RESET_RE.search(found.group("rest") or "")
+    return {"said": ("%s limit" % kind)[:40], "until": reset_time(reset, now) if reset else None}
+
+
+def dry_files(bus, account, limit=None):
+    """The file marking an account out of usage. A reset time already there and later than this one is kept: a session
+    limit can come and go inside a weekly one."""
+    rel = "accounts/%s.json" % account
+    held = bus.doc(rel)
+    until, kept = (limit or {}).get("until"), dry_until(held)
+    if kept and (not until or kept > until):
+        until = kept
+    doc = {"out_of_usage": now_iso()}
+    if until:
+        doc["until"] = until
+    said = (limit or {}).get("said")
+    if isinstance(said, str) and SAID_RE.match(said):
+        doc["said"] = said
+    return {rel: dumps(doc)}
+
+
 def lost_lane(bus, run, lane, account):
     """The file saying account lost this lane. Its own file: the next claim overwrites a beat, and old copies never read it."""
     rel = "runs/%s/freed/%s.json" % (run, lane)
@@ -718,11 +898,12 @@ def rejoined(bus, run, lane, token):
     return files
 
 
-def claim_lane(bus, run, account, lane=None, where=None, allow_second=False, token=None):
+def claim_lane(bus, run, account, lane=None, where=None, allow_second=False, token=None, cap=None):
     """Atomically claim a lane: the named one, or the first open one. Returns its name.
 
     An account takes one lane per run unless allow_second is set, which is how a lane orphaned by an account that
-    ran out of usage still gets picked up when every account already has one. A claim only lands if the push wins.
+    ran out of usage still gets picked up when every account already has one, and then no more than cap, if given. A
+    claim only lands if the push wins.
 
     token marks the one session holding the lane. Rejoining a lane the account holds moves the token, so a restarted
     session replaces its dead predecessor, and the predecessor, if it was not dead, is told it lost the lane."""
@@ -744,6 +925,9 @@ def claim_lane(bus, run, account, lane=None, where=None, allow_second=False, tok
                 raise Taken("%s already holds lane %s in %s" % (account, mine[0], run))
             won["lane"] = mine[0]
             return rejoined(bus, run, mine[0], token) if token else {}
+        live = [n for n in mine if beat_of(bus, run, n).get("status", "claimed") in LIVE_BEATS]
+        if cap is not None and len(live) >= cap:
+            raise Taken("%s already holds %d live lanes in %s, its most" % (account, len(live), run))
         if lane:
             if lane not in names:
                 raise FbError("no lane %s in %s" % (lane, run))
@@ -752,6 +936,8 @@ def claim_lane(bus, run, account, lane=None, where=None, allow_second=False, tok
             candidates = names
         open_lanes = [n for n in candidates if not bus.exists("runs/%s/claims/%s.json" % (run, n))]
         if not lane:  # naming a lane is a person's call, and still works; taking whatever is open is not
+            # A resting fixer lane has no claim and nothing to do; one back on offer waits a while for its own account.
+            open_lanes = [n for n in open_lanes if beat_of(bus, run, n).get("status") not in ("done", "blocked") and not fixer_kept_for(bus, run, n, account)]
             cool = [n for n in open_lanes if cooling(bus, run, n, account)]
             open_lanes = [n for n in open_lanes if n not in cool]
             if cool and not open_lanes:
@@ -764,8 +950,13 @@ def claim_lane(bus, run, account, lane=None, where=None, allow_second=False, tok
         if took and took != account:
             doc["took_from"] = took  # join tells a person, so a lane that never starts is no takeover
         beat = {"at": now_iso(), "status": "working", "account": account, "note": "joined" if token else "claimed"}
-        return {"runs/%s/claims/%s.json" % (run, won["lane"]): dumps(doc),
-                "runs/%s/beats/%s.json" % (run, won["lane"]): dumps(beat)}
+        files = {"runs/%s/claims/%s.json" % (run, won["lane"]): dumps(doc),
+                 "runs/%s/beats/%s.json" % (run, won["lane"]): dumps(beat)}
+        if won["lane"] == fixer_lane(lanes_of(bus, run)):
+            kept = bus.doc("runs/%s/%s" % (run, FIXER_FILE))
+            if kept.get("account") != account and not kept.get("pinned"):
+                files["runs/%s/%s" % (run, FIXER_FILE)] = dumps({"account": account, "at": now_iso(), "pinned": False})
+        return files
 
     bus.commit(mutate, "claim(%s): %s" % (run, account))
     return won.get("lane")
@@ -794,6 +985,11 @@ def back_on_offer(bus, run):
         if beat.get("status") == "open" and (held or str(beat.get("note", "")).startswith("freed: ")):
             files["runs/%s/beats/%s.json" % (run, name)] = dumps(dict(beat, at=now_iso(), note="back on offer after a resume"))
     return files
+
+
+def accounts_back_in(bus):
+    """A person's resume is how a brief 429, or an account that was topped up, gets lanes again."""
+    return {"accounts/" + name: None for name in bus.listdir("accounts") if name.endswith(".json") and out_of_usage(bus, name[:-5])}
 
 
 def has_cooled_lane(bus, run):
@@ -909,8 +1105,61 @@ def standing_checks(rows):
     return [r for r, family, times in seen if not (times and times[1] is not None and newest.get(family, times[1]) > times[1])]
 
 
+MAIN_WALK = 8  # how many commits back from the base branch's head a reading may look for one whose checks have finished
+
+
 def main_checks(slug, base, only):
-    """What the checks on the base branch's head say: red, green, or None for nothing to go on. REST, because cloud
+    """What the checks say on the newest of the base branch's last MAIN_WALK commits that has a verdict. Full runs on
+    the base branch land in waves: a run on a commit that a later merge superseded is cancelled, and the head's own
+    run is nearly always still going, so a reading of the head alone said nothing for hours while main was red and
+    main.json kept its last green. A commit with no verdict is passed over; the reading names the commit it is of.
+    None when none of them says anything, or the commits cannot be listed."""
+    if not (isinstance(base, str) and SLUG_RE.match(slug) and BRANCH_RE.match(base) and shutil.which("gh")):
+        return None
+    seen = main_checks_at(slug, base, only)
+    if seen is not None:
+        return seen
+    proc = run_cmd(["gh", "api", "repos/%s/commits?sha=%s&per_page=100" % (slug, urllib.parse.quote(base, safe=""))],
+                   check=False, timeout=MAIN_ASK_SECONDS)
+    if proc.returncode != 0:
+        return None
+    try:
+        listed = {c["sha"]: c for c in json.loads(proc.stdout) if isinstance(c, dict) and isinstance(c.get("sha"), str)}
+        sha = next(iter(listed), None)
+    except (ValueError, KeyError, TypeError):
+        return None
+    shas = []  # the base branch's own line, first parents only: a merged branch's commits were tested as a pull request
+    while sha in listed and len(shas) < MAIN_WALK:
+        shas.append(sha)
+        parents = listed[sha].get("parents") or [{}]
+        sha = parents[0].get("sha") if isinstance(parents[0], dict) else None
+    for sha in shas[1:]:  # the first is the head, read above
+        if isinstance(sha, str) and SHA_RE.match(sha):
+            seen = main_checks_at(slug, sha, only)
+            if seen is not None:
+                return seen
+    return None
+
+
+def runs_finished(slug, sha):
+    """True when every workflow run on this commit has finished and none was cancelled. A run that has not started its
+    jobs has no check rows yet, so the rows of a commit whose full run is queued, or was cancelled before it began,
+    are only the quick checks, and read green while the full suite has said nothing (rr-11-19-26: main.json stayed
+    green for hours over a red full run). False when the runs cannot be read."""
+    proc = run_cmd(["gh", "api", "repos/%s/actions/runs?head_sha=%s&per_page=100" % (slug, sha)], check=False, timeout=MAIN_ASK_SECONDS)
+    if proc.returncode != 0:
+        return False
+    try:
+        runs = json.loads(proc.stdout).get("workflow_runs")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(runs, list):
+        return False
+    return all(isinstance(r, dict) and r.get("status") == "completed" and r.get("conclusion") != "cancelled" for r in runs)
+
+
+def main_checks_at(slug, base, only):
+    """What the checks on one commit of the base branch (its name for the head, or a sha) say: red, green, or None for nothing to go on. REST, because cloud
     sessions refuse GraphQL. The slug comes from this clone's remote and not from the bus.
 
     Red: a check that stands ended in MAIN_RED. Green: every one that stands ended in MAIN_GREEN, at least one of them
@@ -930,6 +1179,8 @@ def main_checks(slug, base, only):
     sha = rows[0].get("head_sha") if rows else None
     if not (isinstance(sha, str) and SHA_RE.match(sha)) or any(r.get("head_sha") != sha for r in rows):
         return None  # main moved between two pages, and a reading across commits is of neither. Before `only`, which could hide it
+    if not runs_finished(slug, sha):
+        return None
     rows = standing_checks([r for r in rows if isinstance(r.get("name"), str) and (not only or r["name"] in only)])
     failing = [r["name"] for r in rows if r.get("status") == "completed" and r.get("conclusion") in MAIN_RED]
     if failing:
@@ -938,6 +1189,84 @@ def main_checks(slug, base, only):
             and all(any(r["name"] == name for r in rows) for name in only)):
         return {"state": "green", "sha": sha, "failing": []}
     return None
+
+
+def gh_pages(path, timeout=MAIN_ASK_SECONDS):
+    """Every page of a REST read, as a list of the decoded pages. REST and never GraphQL, because cloud sessions refuse
+    GraphQL, and with it `gh pr checks` and `gh pr list`. Raises FbError when gh fails or answers with something else."""
+    proc = run_cmd(["gh", "api", "--paginate", path], check=False, timeout=timeout)
+    if proc.returncode != 0:
+        said = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise FbError("gh api %s failed: %s" % (path, said[0][:200] if said else "exit %d" % proc.returncode))
+    pages, text, at = [], proc.stdout.strip(), 0
+    try:
+        while at < len(text):  # --paginate prints one page after another, with nothing between them
+            page, at = json.JSONDecoder().raw_decode(text, at)
+            pages.append(page)
+            at += len(text[at:]) - len(text[at:].lstrip())
+    except ValueError:
+        raise FbError("gh api %s answered with something that is not JSON" % path)
+    return pages
+
+
+def pr_slug(args):
+    slug = repo_slug(getattr(args, "remote", None) or cwd_remote())
+    if not SLUG_RE.match(slug):
+        raise FbError("cannot tell owner/name from the remote %s: pass --remote" % slug)
+    return slug
+
+
+def pr_checks(slug, sha):
+    """Where one commit's checks stand: `pending` while any that stands is unfinished or none has reported yet, else
+    `red` if any ended in failure, else `green`. The same reading of reruns as main's (standing_checks)."""
+    rows = []
+    for page in gh_pages("repos/%s/commits/%s/check-runs?per_page=100" % (slug, sha)):
+        rows += page.get("check_runs", []) if isinstance(page, dict) else []
+    rows = standing_checks([r for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)])
+    unfinished = [r["name"] for r in rows if r.get("status") != "completed"]
+    failing = [r["name"] for r in rows if r.get("status") == "completed" and r.get("conclusion") in MAIN_RED]
+    if not rows or unfinished:
+        state = "pending"
+    else:
+        state = "red" if failing else "green"
+    return {"state": state, "failing": clean_names(sorted(failing)), "unfinished": clean_names(sorted(unfinished)), "checks": len(rows)}
+
+
+def merge_owner(slug, base):
+    """Who merges this repo's PRs, from .github/autopilot.json on the base branch. `repo`: the repo has its own review
+    and merge automation (pipeline own or gate), so a lander only keeps PRs mergeable and never merges. `person`: the
+    policy stops at the open PR. `lander`: nothing says otherwise. `unknown` when the file cannot be read: merge nothing."""
+    path = "repos/%s/contents/.github/autopilot.json?ref=%s" % (slug, urllib.parse.quote(base, safe=""))
+    proc = run_cmd(["gh", "api", path], check=False, timeout=MAIN_ASK_SECONDS)
+    if proc.returncode != 0:
+        return "lander" if "404" in (proc.stderr or "") + (proc.stdout or "") else "unknown"
+    try:
+        policy = json.loads(base64.b64decode(json.loads(proc.stdout)["content"]).decode("utf-8"))
+    except Exception:
+        return "unknown"
+    if not isinstance(policy, dict):
+        return "unknown"
+    if policy.get("pipeline") in ("own", "gate"):
+        return "repo"
+    if policy.get("pipeline") == "none" or policy.get("level") in ("manual", "ai-review"):
+        return "person"
+    return "lander"
+
+
+def lane_queue(slug, lane, stuck=None):
+    """A lane's open PRs, oldest first, read with REST. A stuck PR is the fixer lane's queue, not its own lane's: by the
+    bus's open stuck records when the caller could read them (stuck, a set of PR numbers), else by the label."""
+    prs = []
+    for page in gh_pages("repos/%s/pulls?state=open&per_page=100" % slug):
+        for pr in page if isinstance(page, list) else []:
+            labels = [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)]
+            held = pr.get("number") in stuck if stuck is not None else STUCK_LABEL in labels
+            if (not held) if lane == FIXER else (held or "lane:%s" % lane not in labels):
+                continue
+            prs.append({"number": pr.get("number"), "title": pr.get("title"), "head": (pr.get("head") or {}).get("ref"),
+                        "sha": (pr.get("head") or {}).get("sha"), "base": (pr.get("base") or {}).get("ref"),
+                        "draft": bool(pr.get("draft")), "auto_merge": pr.get("auto_merge") is not None})
+    return sorted(prs, key=lambda pr: pr["number"] or 0)
 
 
 def look_at_main(bus, run, account, asked=None):
@@ -976,6 +1305,88 @@ def look_at_main(bus, run, account, asked=None):
         return seen
     except Exception:  # bad JSON, a timeout, anything: a conductor pass must not die from this
         return None
+
+
+def lane_prs(slug, since):
+    """Per lane, the fast-builder PRs merged since `since` and the ones open now, counted from each PR's lane:<lane>
+    label. REST, as main_checks. None when gh cannot say. Label names come from GitHub: callers look up only lanes the
+    bus names."""
+    if not (isinstance(slug, str) and SLUG_RE.match(slug) and isinstance(since, str) and shutil.which("gh")):
+        return None
+    try:
+        start = parse_iso(since)
+    except ValueError:
+        return None
+    url = "repos/%s/issues?state=all&labels=fast-builder&per_page=100&since=%s" % (slug, urllib.parse.quote(since, safe=""))
+    proc = run_cmd(["gh", "api", "--paginate", url], check=False, timeout=MAIN_ASK_SECONDS)
+    if proc.returncode != 0:
+        return None
+    rows, text, at = [], proc.stdout.strip(), 0
+    while at < len(text):  # one array per page, one after the other
+        page, at = json.JSONDecoder().raw_decode(text, at)
+        if not isinstance(page, list):
+            return None
+        rows += page
+        at += len(text[at:]) - len(text[at:].lstrip())
+    counts = {}
+    for row in rows:
+        pr = row.get("pull_request") if isinstance(row, dict) else None
+        if not isinstance(pr, dict):
+            continue  # an issue, not a PR
+        names = [l.get("name") for l in row.get("labels") or [] if isinstance(l, dict)]
+        merged = pr.get("merged_at")
+        for name in names:
+            if not (isinstance(name, str) and name.startswith("lane:")):
+                continue
+            tally = counts.setdefault(name[5:], {"merged": 0, "open": 0})
+            if row.get("state") == "open":
+                tally["open"] += 1
+            elif isinstance(merged, str) and parse_iso(merged) >= start:
+                tally["merged"] += 1
+    return counts
+
+
+def prs_mark(bus, run):
+    return "%s.prs-%s" % (bus.dir, run)
+
+
+def look_at_prs(bus, run, account=None):
+    """Refresh this machine's count of each lane's PRs for STATUS.md, at most every MAIN_SECONDS. Outside the commit, as
+    look_at_main: gh must not hold the bus checkout. With an account, only the lease holder asks, as for main.
+    Whatever goes wrong leaves the last count standing."""
+    try:
+        if account is not None:
+            lease = bus.doc("runs/%s/conductor.json" % run)
+            if lease.get("holder") not in (None, account) and age_minutes(lease.get("at")) < LEASE_MINUTES:
+                return
+        if run_state(bus, run)["action"] != GO:
+            return
+        mark = prs_mark(bus, run)
+        if os.path.exists(mark) and abs(time.time() - os.path.getmtime(mark)) < MAIN_SECONDS:
+            return
+        since = bus.doc("runs/%s/job.json" % run).get("kicked_off")
+        if os.path.exists(mark):  # the throttle, even when gh fails, and the last count stays
+            os.utime(mark, None)
+        else:
+            write_file(mark, "{}")
+        bus.release()
+        counts = lane_prs(repo_slug(bus.remote), since)
+        if counts is not None:
+            write_file(mark, json.dumps({"at": now_iso(), "lanes": counts}))
+    except Exception:  # a count is for people to read: a conductor pass must not die from it
+        return
+
+
+def pr_counts(bus, run):
+    """This machine's last count, by lane name the bus knows: {"lane": {"merged": n, "open": n}}, and when it was taken."""
+    doc = read_json(prs_mark(bus, run)) or {}
+    lanes = doc.get("lanes") if isinstance(doc, dict) and isinstance(doc.get("lanes"), dict) else {}
+    out = {}
+    for name in lane_names(bus, run):
+        tally = lanes.get(name)
+        if isinstance(tally, dict) and all(isinstance(tally.get(k), int) for k in ("merged", "open")):
+            out[name] = {"merged": tally["merged"], "open": tally["open"]}
+    return out, doc.get("at") if isinstance(doc, dict) and isinstance(doc.get("at"), str) else None
 
 
 def main_view(bus, run, doc=None):
@@ -1055,18 +1466,121 @@ def hours_left(deadline):
 
 
 def overflow_requests(bus, run, account, files, skip):
-    """A lane marked done while others work and time is left is a lane that may have stopped early. Once per lane: the
-    text is the marker, and it lands in the commit that checked for it."""
+    """A lane marked done while others work is a lane that may have stopped early, unless the deadline is under an hour
+    away. A deadline already passed does not count: it sized the run, and the run goes on until a person stops it. Once
+    each time a lane is marked done: the text, with the time it was marked, is the marker, and it lands in the commit that checked for it."""
     names = lane_names(bus, run)
     if not any(beat_of(bus, run, n).get("status") == "working" and n not in skip for n in names):
         return
-    if hours_left(bus.doc("runs/%s/job.json" % run).get("deadline")) <= OVERFLOW_HOURS:
-        return
+    if 0 < hours_left(bus.doc("runs/%s/job.json" % run).get("deadline")) <= OVERFLOW_HOURS:
+        return  # past the deadline it asks again: a run still running is not done, and only a person ends it
     asked = [m.get("body") for m in messages_for(bus, run, "conductor")]
+    reopens = reopen_counts(bus, run)
+    fixer = fixer_lane(lanes_of(bus, run))
     for name in names:
-        body = "Lane %s is marked done while other lanes are still working and there is time left. Find it more work from the plan's Overflow section or the most loaded lane." % name
+        if name == fixer:
+            continue  # done is where the fixer lane rests between stuck PRs, not a lane that stopped early
+        again = " again, after %d reopening%s," % (reopens[name], "" if reopens[name] == 1 else "s") if reopens.get(name) else ""
+        body = "Lane %s is marked done%s while other lanes are still working. Find it more work from the plan's Overflow section or the most loaded lane, and hand it over with fb.py reopen --lane %s --body \"the work\", which also restarts the lane if its session has ended." % (name, again, name)
         if beat_of(bus, run, name).get("status") == "done" and body not in asked:
             add_message(files, run, account, "conductor", "request", body)
+
+
+STOPPED_NOTE = ("This lane was marked stopped while run %s is still running, so it is back on offer. Stopped is only the answer to "
+                "drain or stop. The deadline is not a stop: it sized the run, and the run goes on until a person stops it. Take the "
+                "next item on your list, then the plan's Overflow, then ask the conductor, as Finishing in lane-lead.md says. Only "
+                "if everything left waits on a person: fb.py lane-state blocked.")
+
+
+def stopped_lanes(bus, run, account, files, report):
+    """A lane marked stopped while the run is running is work nobody does: it keeps its claim, so no listener offers it,
+    nothing asks for more work for it, and the run cannot close around it. Lane leads have stopped this way at the
+    deadline. Put it back on offer with a note saying why, up to STOPPED_OFFERS times a lane, then tell a person once."""
+    counts = {k: v for k, v in bus.doc("runs/%s/%s" % (run, STOPPED_FILE)).items() if isinstance(v, int) and not isinstance(v, bool)}
+    told = set(m.get("body") for m in messages_for(bus, run, "human"))
+    changed = False
+    for name in lane_names(bus, run):
+        beat = beat_of(bus, run, name)
+        if beat.get("status") != "stopped" or name in report["freed"]:
+            continue
+        if counts.get(name, 0) >= STOPPED_OFFERS:
+            body = "Lane %s has marked itself stopped %d times while run %s is still running, so it is no longer put back on offer. Read its handoff: if it is finished, /fast-builder:stop --run %s or give it more work with fb.py reopen --lane %s --body \"the work\"; if it waits on you, answer it." % (name, counts[name] + 1, run, run, name)
+            if body not in told:
+                add_message(files, run, account, "human", "needs-human", body)
+            continue
+        counts[name] = counts.get(name, 0) + 1
+        changed = True
+        handoff = "runs/%s/handoffs/%s.md" % (run, name)
+        files[handoff] = (bus.read(handoff) or "") + "\n## Back on offer at %s\n\n%s\n" % (now_iso(), STOPPED_NOTE % run)
+        add_message(files, run, account, name, "request", STOPPED_NOTE % run)
+        files["runs/%s/claims/%s.json" % (run, name)] = None
+        files["runs/%s/beats/%s.json" % (run, name)] = dumps({"at": now_iso(), "status": "open", "account": None, "note": "stopped while the run is running: back on offer"})
+        report["reoffered"].append(name)
+    if changed:
+        files["runs/%s/%s" % (run, STOPPED_FILE)] = dumps(counts)
+
+
+def reopen_counts(bus, run):
+    """How many times each lane was reopened with more work. Anything but a count reads as none."""
+    doc = bus.doc("runs/%s/reopens.json" % run)
+    return {k: v for k, v in doc.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+
+
+def reopen_lane(bus, run, lane, frm, body, files):
+    """Hand a lane more work, into files. The work goes to its inbox, and to its handoff, which is what a fresh session
+    reads first. A lane marked done or blocked is put back on offer, so whichever listener sees it next starts it fresh,
+    cloud or local, this account or another, and a lane nobody takes tells a person in 30 minutes as any open lane does.
+    A session of its own that is somehow still there finds the lane lost, saves its work and leaves.
+    The product is no longer known to be finished, so a final check already recorded no longer counts. Returns what it did."""
+    add_message(files, run, frm, lane, "request", body)
+    files["runs/%s/%s" % (run, FINAL_FILE)] = None
+    files["runs/%s/%s" % (run, FINAL_ASKED_FILE)] = None
+    beat = beat_of(bus, run, lane)
+    if beat.get("status") not in ("done", "blocked"):
+        return "sent"
+    counts = reopen_counts(bus, run)
+    counts[lane] = counts.get(lane, 0) + 1
+    files["runs/%s/reopens.json" % run] = dumps(counts)
+    handoff = "runs/%s/handoffs/%s.md" % (run, lane)
+    files[handoff] = (bus.read(handoff) or "") + "\n## Reopened by %s at %s\n\nThis lane was marked %s and has more work. Start here:\n\n%s\n" % (frm, now_iso(), beat.get("status"), body)
+    files["runs/%s/claims/%s.json" % (run, lane)] = None
+    files["runs/%s/beats/%s.json" % (run, lane)] = dumps({"at": now_iso(), "status": "open", "account": None, "note": "reopened with more work"})
+    return "freed"
+
+
+FINAL_CHECK = ("Every lane is marked done or blocked, so before run %s closes, check the product against the plan. Read the plan's Goal "
+               "and the Done means of every lane's rules (runs/%s/lanes/ on the bus). Check them against main as it is now, the open PRs "
+               "labelled fast-builder, and the open issues the plan names. For each gap in another lane's paths: fb.py reopen --lane <owner> "
+               "--body \"the work\". Build the gaps in your own paths. When nothing is left: fb.py final-check --note \"what you checked\", "
+               "then fb.py lane-state done. The run closes once every lane is done or blocked and that check is recorded.")
+
+
+def needs_final_check(bus, run):
+    """Whether this run closes only after a final check. Runs published by older copies never knew of one."""
+    return version_tuple(bus.doc("runs/%s/job.json" % run).get("min_version")) >= FINAL_CHECK_SINCE
+
+
+def close_or_check(bus, run, account, names, statuses, files):
+    """Every lane is done or blocked: what is done next. Close the run if the product was checked against the plan since
+    the last lane was reopened. Otherwise reopen the steward lane, once, with the final check as its work. If every lane
+    is done again and still nothing was recorded, close anyway and tell a person: a run must not stay open forever on a
+    check nobody makes. Returns whether the run closed."""
+    blocked = statuses.count("blocked")
+    reason = "every lane is done" if not blocked else "%d lanes done, %d blocked" % (statuses.count("done"), blocked)
+    final = bus.doc("runs/%s/%s" % (run, FINAL_FILE))
+    if needs_final_check(bus, run) and not final.get("at"):
+        steward = next((n for n in names if is_steward(bus, run, n)), None)
+        if steward and not bus.doc("runs/%s/%s" % (run, FINAL_ASKED_FILE)).get("at"):
+            reopen_lane(bus, run, steward, "conductor", FINAL_CHECK % (run, run), files)
+            files["runs/%s/%s" % (run, FINAL_ASKED_FILE)] = dumps({"at": now_iso(), "by": account, "lane": steward})
+            add_message(files, run, account, "all", "note", "Every lane is done or blocked. Lane %s is reopened to check the product against the plan before the run closes." % steward)
+            return False
+        reason += "; the final check of the product was asked for and never recorded"
+        add_message(files, run, account, "human", "needs-human", "Run %s closed with no final check of the product against the plan: every lane stopped without recording one. Look at the plan's Goal and each lane's Done means, and start a new run for what is missing." % run)
+    elif final.get("at"):
+        reason += "; final check by %s" % str(final.get("by"))[:60]
+    files["runs/%s/control.json" % run] = dumps({"state": "finished", "reason": reason, "by": account, "at": now_iso()})
+    return True
 
 
 def requests_doc(bus, run):
@@ -1098,7 +1612,7 @@ def lane_is_live(bus, run, name):
     """Whether a session looks to be on this lane: joined, working and beating. A lane marked done still has its claim,
     and its account's listener still renews the lease, with nobody left to read anything."""
     beat = beat_of(bus, run, name)
-    return bool(bus.doc("runs/%s/claims/%s.json" % (run, name)).get("session")) and beat.get("status") == "working" and abs(age_minutes(beat.get("at"))) < STALE_MINUTES
+    return bool(bus.doc("runs/%s/claims/%s.json" % (run, name)).get("session")) and beat.get("status") == "working" and abs(quiet_minutes(bus, run, name)) < STALE_MINUTES
 
 
 def unread_requests(bus, run, account, files, skip):
@@ -1128,12 +1642,17 @@ def conduct(bus, run, account, stale_minutes=STALE_MINUTES, asked=None):
     Takes or renews the lease; frees lanes whose account went quiet, so another account takes them over; closes
     the run once every lane is done; watches main, unclaimed lanes and lanes done early; rewrites STATUS.md. Returns
     what it did and what needs judgement."""
-    report = {"run": run, "holder": None, "freed": [], "finished": False, "moved_from": None}
+    report = {"run": run, "holder": None, "freed": [], "reoffered": [], "finished": False, "moved_from": None}
+    if too_old(bus, run):  # it would free and hand out lanes by rules the run has moved past
+        report["too_old"] = True
+        return report
     seen = look_at_main(bus, run, account, asked)
+    if not (asked and asked.get("hung")):
+        look_at_prs(bus, run, account)
 
     def mutate():
         files = {}
-        report.update(freed=[], finished=False, moved_from=None)
+        report.update(freed=[], reoffered=[], finished=False, moved_from=None)
         lease = bus.doc("runs/%s/conductor.json" % run)
         report["holder"] = lease.get("holder")
         if lease.get("holder") not in (None, account) and age_minutes(lease.get("at")) < LEASE_MINUTES:
@@ -1145,7 +1664,8 @@ def conduct(bus, run, account, stale_minutes=STALE_MINUTES, asked=None):
         if held and run_state(bus, run)["action"] == GO:
             stale = _stale(bus, run, stale_minutes)
             names = lane_names(bus, run)
-            if not main and not stale and not (names and all(beat_of(bus, run, n).get("status") in ("done", "blocked") for n in names)):
+            statuses = [beat_of(bus, run, n).get("status") for n in names]
+            if not main and not stale and "stopped" not in statuses and not (names and all(s in ("done", "blocked") for s in statuses)):
                 return {}
         report["holder"] = account
         files["runs/%s/conductor.json" % run] = dumps({"holder": account, "at": now_iso()})
@@ -1167,15 +1687,14 @@ def conduct(bus, run, account, stale_minutes=STALE_MINUTES, asked=None):
                 files["runs/%s/msgs/%s.json" % (run, make_id(account))] = dumps(note)
                 report["freed"].append(name)
             files.update(main)
+            stopped_lanes(bus, run, account, files, report)
+            old_listener_alerts(bus, run, account, files)
             unclaimed_alerts(bus, run, account, files, report["freed"])
             overflow_requests(bus, run, account, files, report["freed"])
             unread_requests(bus, run, account, files, report["freed"])
             statuses = [beat_of(bus, run, n).get("status") for n in names]
             if names and all(s in ("done", "blocked") for s in statuses):
-                blocked = statuses.count("blocked")
-                reason = "every lane is done" if not blocked else "%d lanes done, %d blocked" % (statuses.count("done"), blocked)
-                files["runs/%s/control.json" % run] = dumps({"state": "finished", "reason": reason, "by": account, "at": now_iso()})
-                report["finished"] = True
+                report["finished"] = close_or_check(bus, run, account, names, statuses, files)
         elif bus.doc("runs/%s/control.json" % run).get("state") in ("draining", "stopping"):
             quiet = _stale(bus, run, stale_minutes)
             if all(n in quiet or beat_of(bus, run, n).get("status") in ("done", "blocked", "stopped", "open", None) for n in names):
@@ -1190,17 +1709,48 @@ def conduct(bus, run, account, stale_minutes=STALE_MINUTES, asked=None):
     return report
 
 
+def old_listener_alerts(bus, run, account, files):
+    """One needs-human per listener heard from in the last day that runs a copy older than the run asks for. Its conductor
+    and claims follow older rules, and nothing on the bus can make it stop: only updating it can."""
+    need = bus.doc("runs/%s/job.json" % run).get("min_version")
+    if not need:
+        return
+    told = set(m.get("body") for m in messages_for(bus, run, "human"))
+    shown = re.sub(r"[^0-9.]", "", str(need))[:20]
+    for name in bus.listdir("listeners"):
+        who, doc = name[:-5], bus.doc("listeners/" + name)
+        if not name.endswith(".json") or not NAME_RE.match(who) or abs(age_minutes(doc.get("at"))) >= 24 * 60:
+            continue
+        if version_tuple(doc.get("version")) >= version_tuple(need):
+            continue
+        have = re.sub(r"[^0-9.]", "", str(doc.get("version") or ""))[:20] or "an unknown version"
+        body = "Listener %s runs fast-builder %s, older than the %s run %s needs, so it still frees and takes lanes by older rules. Update the plugin on that account and run /fast-builder:listen again." % (who, have, shown, run)
+        if body not in told:
+            add_message(files, run, account, "human", "needs-human", body)
+
+
 def quiet_limit(claim, stale_minutes):
     """How long a lane may go without a beat. A claim no session joined gets less. The token is what says so and not the
     beat's note: an old copy's join sets the token and leaves the note `claimed` until its first tick."""
     return stale_minutes if claim.get("session") else min(stale_minutes, CLAIM_QUIET_MINUTES)
 
 
+def quiet_minutes(bus, run, name):
+    """How long a lane has gone unheard: since its own beat, or since its listener last spoke for this very session if that
+    is later. Never longer than VOUCH_MAX_MINUTES on a listener's word alone."""
+    beat, claim = beat_of(bus, run, name), bus.doc("runs/%s/claims/%s.json" % (run, name))
+    quiet = age_minutes(beat.get("at"))
+    alive = bus.doc("runs/%s/alive/%s.json" % (run, name))
+    if claim.get("session") and alive.get("session") == claim.get("session") and alive.get("account") == claim.get("account") and quiet < VOUCH_MAX_MINUTES:
+        quiet = min(quiet, max(0.0, age_minutes(alive.get("at"))))
+    return quiet
+
+
 def _stale(bus, run, stale_minutes):
     out = []
     for name in lane_names(bus, run):
         beat = beat_of(bus, run, name)
-        if bus.exists("runs/%s/claims/%s.json" % (run, name)) and beat.get("status") == "working" and age_minutes(beat.get("at")) >= quiet_limit(bus.doc("runs/%s/claims/%s.json" % (run, name)), stale_minutes):
+        if bus.exists("runs/%s/claims/%s.json" % (run, name)) and beat.get("status") == "working" and quiet_minutes(bus, run, name) >= quiet_limit(bus.doc("runs/%s/claims/%s.json" % (run, name)), stale_minutes):
             out.append(name)
     return out
 
@@ -1229,6 +1779,34 @@ def render_holders(bus, runs):
     return lines + ([""] + ["Latest takeovers:"] + ["- %s" % body for body in moved] if moved else []) + [""]
 
 
+def main_session(bus, run):
+    """Where the session a person talks to is. Everything else in a run can move by itself, but that conversation can't."""
+    desk = bus.doc("runs/%s/desk.json" % run)
+
+    def plain(key):  # anyone can push anything, and this is read out to a person and to the model summarising for them
+        return re.sub(r"[^\w.:-]", "", str(desk.get(key) or ""))[:64] or None
+    account = plain("account") if NAME_RE.match(str(desk.get("account"))) else None
+    return {"account": account, "computer": plain("computer"), "since": plain("since"), "out_of_usage": out_of_usage(bus, account) if account else None}
+
+
+def who_runs_it(bus, run):
+    """The lines that say who to go to when something needs a person."""
+    main = main_session(bus, run)
+    if main["account"]:
+        where = " on %s" % main["computer"] if main["computer"] else ""
+        line = "Main session: **%s**%s, since %s." % (main["account"], where, main["since"])
+        if main["out_of_usage"]:
+            line += " **That account ran out of usage at %s: continue from another account.**" % main["out_of_usage"]
+    else:
+        line = "Main session: not recorded for this run."
+    holder = bus.doc("runs/%s/conductor.json" % run).get("holder")
+    lines = [line, "Conductor: %s." % (holder if NAME_RE.match(str(holder)) else "none yet")]
+    dry = sorted(n[:-5] for n in bus.listdir("accounts") if n.endswith(".json") and out_of_usage(bus, n[:-5]))
+    if dry:
+        lines.append("Out of usage, so offered no lanes: %s." % ", ".join("%s %s" % (name, back_in(bus, name)) for name in dry))
+    return lines
+
+
 def render_status(bus, fresh=None):
     """fresh: main.json docs this very commit is about to write, by run."""
     lines = ["# fast-builder status", "", "Updated %s." % now_iso(), ""]
@@ -1240,17 +1818,439 @@ def render_status(bus, fresh=None):
         job = bus.doc("runs/%s/job.json" % run)
         state = run_state(bus, run)
         lines += ["## %s: %s" % (run, state["state"]), "", job.get("goal", ""), ""]
+        lines += who_runs_it(bus, run) + [""]
         main = main_view(bus, run, (fresh or {}).get(run))
         if main["state"] != "unknown":
             lines += ["Main is %s at %s since %s.%s" % (main["state"], main["sha"][:7], main["since"], " Failing: %s." % ", ".join(main["failing"]) if main["failing"] else ""), ""]
-        lines += ["| Lane | Account | Status | Last beat (min) | Note |", "|---|---|---|---|---|"]
+        prs, counted = pr_counts(bus, run)
+        lines += ["| Lane | Account | Status | Last beat (min) | Merged / open PRs | Note |", "|---|---|---|---|---|---|"]
         for row in lane_table(bus, run):
-            lines.append("| %s | %s | %s | %s | %s |" % (row["lane"], row["account"] or "-", row["status"], row["beat_age_min"] if row["beat_age_min"] is not None else "-", row["note"].replace("|", "/")[:80]))
+            note = row["note"]
+            if row["alive_min"] is not None and row["beat_age_min"] is not None and row["alive_min"] < row["beat_age_min"]:
+                note = "working, says its listener %s min ago; %s" % (row["alive_min"], note)
+            tally = prs.get(row["lane"]) if counted else None
+            lines.append("| %s | %s | %s | %s | %s | %s |" % (row["lane"], row["account"] or "-", row["status"], row["beat_age_min"] if row["beat_age_min"] is not None else "-",
+                                                         "%d / %d" % (tally["merged"], tally["open"]) if tally else ("0 / 0" if counted else "-"), note.replace("|", "/")[:80]))
+        if counted:
+            lines += ["", "PRs merged since the run began, and open now, by `lane:` label, as of %s." % counted]
+        lines += stuck_status_lines(bus, run)
         human = [m for m in messages_for(bus, run, "human") if m.get("kind") == "needs-human"]
         if human:
             lines += ["", "Waiting on a person:"] + ["- %s: %s" % (m["from"], m["body"]) for m in human]
         lines.append("")
     return "\n".join(lines) + "\n"
+
+
+# Stuck PRs and the fixer lane. A lane that cannot get a PR through hands it to the fixer lane and carries on with its
+# next work item. The PR's files go on loan to the fixer until it is resolved, so the two never edit the same file, and
+# the record says which account hit it and which took it over. Labelled and marked on GitHub too, for dashboards.
+
+
+def fixer_lane(lanes):
+    return next((l["name"] for l in lanes.get("lanes", []) if l.get("fixer") and l["name"] == FIXER), None)
+
+
+def fixer_kept_for(bus, run, lane, account):
+    """The other account the fixer lane is kept for, or None. Whoever held it last, or the account the job named, gets
+    it back while its listener is live and it has usage: for FIXER_KEEP_MINUTES after the lane went back on offer, or
+    for as long as that holds when the job pinned it."""
+    if lane != FIXER or fixer_lane(lanes_of(bus, run)) != FIXER:
+        return None
+    kept = bus.doc("runs/%s/%s" % (run, FIXER_FILE))
+    who = kept.get("account")
+    if not isinstance(who, str) or not NAME_RE.match(who) or who == account:
+        return None
+    listener, job = bus.doc("listeners/%s.json" % who), bus.doc("runs/%s/job.json" % run)
+    if out_of_usage(bus, who) or abs(age_minutes(listener.get("at"))) >= LISTENER_LIVE_MINUTES or cooling(bus, run, lane, who):
+        return None
+    if version_tuple(listener.get("version")) < version_tuple(job.get("min_version")):
+        return None
+    if not (listener.get("local", True) if job.get("where", "cloud") == "local" else listener.get("cloud", True) and listener.get("routine")):
+        return None
+    if len([r for r in lane_table(bus, run) if r["account"] == who and r["status"] in LIVE_BEATS]) >= lane_cap(bus, run):
+        return None  # it could not take the lane, so holding it for that account holds it for nobody
+    waited = abs(age_minutes(beat_of(bus, run, lane).get("at")))
+    if waited >= (FIXER_PINNED_MINUTES if kept.get("pinned") else FIXER_KEEP_MINUTES):
+        return None
+    return who
+
+
+def clean_text(value, limit):
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def stuck_record(doc):
+    """A stuck record as anyone may read it: anyone can push anything to the bus. None for one that is not one."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("pr"), int) or isinstance(doc.get("pr"), bool) or not 0 < doc["pr"] < 10 ** 8:
+        return None
+    if not NAME_RE.match(str(doc.get("lane"))) or doc.get("state") not in STUCK_OPEN + ("resolved",):
+        return None
+    files = [p for p in doc.get("files") or [] if isinstance(p, str) and p and not p.startswith("/") and ".." not in p.split("/")] if isinstance(doc.get("files"), list) else []
+
+    def who(key):
+        return doc[key] if NAME_RE.match(str(doc.get(key))) else None
+    branch = doc.get("branch") if isinstance(doc.get("branch"), str) and BRANCH_RE.match(doc["branch"]) and ".." not in doc["branch"] else ""
+    return {"pr": doc["pr"], "url": clean_text(doc.get("url"), 300), "branch": branch, "title": clean_text(doc.get("title"), 200),
+            "files": files[:STUCK_MAX_FILES], "lane": doc["lane"], "account": who("account"), "kind": doc.get("kind") if doc.get("kind") in STUCK_KINDS else "other",
+            "reason": clean_text(doc.get("reason"), STUCK_REASON_LEN), "attempts": doc["attempts"] if isinstance(doc.get("attempts"), int) and not isinstance(doc.get("attempts"), bool) else 1,
+            "at": clean_text(doc.get("at"), 40), "state": doc["state"], "claimed_by": who("claimed_by"), "claimed_at": clean_text(doc.get("claimed_at"), 40) or None,
+            "fixer_note": clean_text(doc.get("fixer_note"), STUCK_REASON_LEN) or None, "outcome": doc.get("outcome") if doc.get("outcome") in STUCK_OUTCOMES else None,
+            "resolved_at": clean_text(doc.get("resolved_at"), 40) or None, "resolved_by": who("resolved_by")}
+
+
+def stuck_records(bus, run, open_only=False):
+    out = []
+    for name in bus.listdir("runs/%s/stuck" % run):
+        if re.match(r"^\d{1,8}\.json\Z", name):
+            rec = stuck_record(bus.json("runs/%s/stuck/%s" % (run, name)))
+            if rec and rec["pr"] == int(name[:-5]) and (rec["state"] in STUCK_OPEN or not open_only):
+                out.append(rec)
+    return sorted(out, key=lambda r: (r["at"], r["pr"]))
+
+
+def loans_of(bus, run, lanes):
+    """{path: lane} for every file of an open stuck PR: the fixer's once it has taken the PR, on hold for nobody while it
+    waits, so the file is never two lanes' at once even while copies of the rules catch up. Only a file its own lane
+    owns can be lent, so a record can move a file from its lane to the fixer and nowhere else."""
+    fixer = fixer_lane(lanes)
+    names = set(l["name"] for l in lanes.get("lanes", []))
+    out = {}
+    if not fixer:
+        return out
+    for rec in stuck_records(bus, run, open_only=True):
+        if rec["lane"] == fixer or rec["lane"] not in names:
+            continue
+        for path in rec["files"]:
+            if not matches(path, lanes.get("shared_ok", [])) and owner_of(path, lanes) == rec["lane"]:
+                out[path] = fixer if rec["state"] == "taken" else ON_HOLD
+    return out
+
+
+def lane_rules(bus, run):
+    """lanes.json as a lane session keeps it for its hooks: ownership, plus what stuck PRs have lent the fixer."""
+    doc = lanes_of(bus, run)
+    doc["loans"] = loans_of(bus, run, doc)
+    return doc
+
+
+def save_lane_rules(bus, session, path):
+    write_file(os.path.join(os.path.dirname(path), "lanes.json"), dumps(lane_rules(bus, session["run"])))
+
+
+def gh_rows(path):
+    """Every row of a paged REST list."""
+    return [row for page in gh_pages(path) if isinstance(page, list) for row in page]
+
+
+def gh_json(args, stdin=None, timeout=60):
+    proc = run_cmd(["gh", "api"] + args, check=False, timeout=timeout, stdin_text=stdin)
+    if proc.returncode != 0:
+        raise FbError("gh api %s: %s" % (args[-1] if args else "", (proc.stderr or proc.stdout).strip()[:200]))
+    return proc.stdout
+
+
+def pr_facts(slug, number):
+    """The PR's state, head and changed files, from GitHub."""
+    if not shutil.which("gh"):
+        raise FbError("gh is not installed, so the PR cannot be looked up")
+    pr = (gh_pages("repos/%s/pulls/%d" % (slug, number)) or [None])[0]
+    if not isinstance(pr, dict):
+        raise FbError("PR #%d: GitHub said something unexpected" % number)
+    files = gh_rows("repos/%s/pulls/%d/files?per_page=100" % (slug, number))
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    names = []
+    for row in files:
+        if isinstance(row, dict) and isinstance(row.get("filename"), str):
+            names.append(row["filename"])
+            if isinstance(row.get("previous_filename"), str):  # a rename takes the old path away from its lane too
+                names.append(row["previous_filename"])
+    ref = head.get("ref")
+    return {"state": "merged" if pr.get("merged_at") else str(pr.get("state")), "branch": ref if isinstance(ref, str) and BRANCH_RE.match(ref) and ".." not in ref else "", "url": clean_text(pr.get("html_url"), 300),
+            "title": clean_text(pr.get("title"), 200), "files": sorted(set(names))}
+
+
+def stuck_marker(rec, run):
+    """The machine-readable line dashboards read. < and > are escaped, so nothing in it can end the HTML comment."""
+    doc = {"v": 1, "run": run, "lane": rec["lane"], "account": rec["account"], "kind": rec["kind"], "reason": rec["reason"], "at": rec["at"], "attempts": rec["attempts"],
+           "claimed_by": rec["claimed_by"], "claimed_at": rec["claimed_at"], "fixer_note": rec["fixer_note"], "state": rec["state"], "outcome": rec["outcome"]}
+    return STUCK_MARK + json.dumps(doc, sort_keys=True).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026") + " -->"
+
+
+def stuck_comment(rec, run):
+    def plain(text):
+        return (text or "").replace("<", "&lt;").replace(">", "&gt;")
+    if rec["state"] == "resolved":
+        lines = ["**fast-builder: no longer stuck** (%s by `%s`)." % (rec["outcome"], rec["resolved_by"] or "-")]
+        if rec["fixer_note"]:
+            lines.append("Note: " + plain(rec["fixer_note"]))
+    else:
+        lines = ["**fast-builder: this PR is stuck** (%s). Lane `%s` on account `%s` handed it to the fixer lane after %d attempt%s:" % (
+            rec["kind"], rec["lane"], rec["account"] or "-", rec["attempts"], "" if rec["attempts"] == 1 else "s"), "", "> " + plain(rec["reason"]), ""]
+        lines.append("Fixer: taken by `%s` at %s." % (rec["claimed_by"], rec["claimed_at"]) if rec["claimed_by"] else "Fixer: not taken yet.")
+        if rec["fixer_note"]:
+            lines.append("Fixer note: " + plain(rec["fixer_note"]))
+    return "\n".join(lines) + "\n\n" + stuck_marker(rec, run) + "\n"
+
+
+def stuck_on_github(slug, rec, run):
+    """Label the PR and keep one marker comment on it current. Best effort: the bus record is what counts, so this says
+    what went wrong rather than failing the command."""
+    if not shutil.which("gh"):
+        return "gh is not installed"
+    problems = []
+    try:
+        if rec["state"] == "resolved":
+            proc = run_cmd(["gh", "api", "-X", "DELETE", "repos/%s/issues/%d/labels/%s" % (slug, rec["pr"], urllib.parse.quote(STUCK_LABEL, safe=""))], check=False, timeout=30)
+            said = (proc.stderr or proc.stdout or "").strip()
+            if proc.returncode != 0 and "404" not in said and "Label does not exist" not in said:
+                raise FbError("%s is still on PR #%d (%s): remove it by hand, or dashboards keep showing it stuck" % (STUCK_LABEL, rec["pr"], said[:150]))
+        else:
+            run_cmd(["gh", "api", "-X", "POST", "repos/%s/labels" % slug, "--input", "-"], check=False, timeout=30,
+                    stdin_text=json.dumps({"name": STUCK_LABEL, "color": "d93f0b", "description": "fast-builder: handed to the fixer lane"}))
+            gh_json(["-X", "POST", "repos/%s/issues/%d/labels" % (slug, rec["pr"]), "--input", "-"], stdin=json.dumps({"labels": [STUCK_LABEL]}), timeout=30)
+    except FbError as exc:
+        problems.append("label: %s" % exc)
+    try:
+        me = (gh_pages("user") or [{}])[0].get("login")
+        comments = gh_rows("repos/%s/issues/%d/comments?per_page=100" % (slug, rec["pr"]))
+        ours = [c for c in comments if isinstance(c, dict) and STUCK_MARK in str(c.get("body")) and isinstance(c.get("id"), int)
+                and isinstance(c.get("user"), dict) and c["user"].get("login") == me]
+        body = json.dumps({"body": stuck_comment(rec, run)})
+        if ours:
+            gh_json(["-X", "PATCH", "repos/%s/issues/comments/%d" % (slug, ours[-1]["id"]), "--input", "-"], stdin=body, timeout=30)
+        elif rec["state"] != "resolved":
+            gh_json(["-X", "POST", "repos/%s/issues/%d/comments" % (slug, rec["pr"]), "--input", "-"], stdin=body, timeout=30)
+    except (FbError, ValueError) as exc:
+        problems.append("comment: %s" % exc)
+    return "; ".join(problems) or "ok"
+
+
+def stuck_brief(rec):
+    return ("PR #%d (%s, branch %s) is stuck and handed to you by lane %s on account %s: %s: %s. Its files are lent to this lane until "
+            "you resolve it. fb.py stuck-list shows the queue; fb.py stuck-take --pr %d starts it." % (
+                rec["pr"], rec["title"] or "untitled", rec["branch"] or "?", rec["lane"], rec["account"] or "?", rec["kind"], rec["reason"], rec["pr"]))
+
+
+def update_stuck(bus, run, number, change, message_text):
+    """Fetch, change one stuck record with change(rec, files) and write it back, in one bus commit. Returns the record."""
+    got = {}
+
+    def mutate():
+        rel = "runs/%s/stuck/%d.json" % (run, number)
+        rec = stuck_record(bus.json(rel))
+        files = {}
+        rec = change(rec, files)
+        got["rec"] = rec
+        if rec is None:
+            return {}
+        files[rel] = dumps(rec)
+        return files
+
+    bus.commit(mutate, message_text)
+    return got.get("rec")
+
+
+def lane_session(cmd):
+    session, path, bus = need_session()
+    bus.sync()
+    claim = bus.doc("runs/%s/claims/%s.json" % (session["run"], session["lane"]))
+    if not holds_claim(claim, session):
+        raise Lost("this session no longer holds lane %s: %s is not yours to run" % (session["lane"], cmd))
+    return session, path, bus
+
+
+def cmd_stuck(args):
+    session, path, bus = lane_session("stuck")
+    run, lane, account = session["run"], session["lane"], session["account"]
+    rules = lane_rules(bus, run)
+    fixer = fixer_lane(rules)
+    if not fixer:
+        raise FbError("run %s has no fixer lane (it was published before fast-builder 0.2.0): mark the lane blocked or ask the conductor instead" % run)
+    if lane == fixer:
+        raise FbError("the fixer lane cannot hand a PR to itself: hand it back with fb.py stuck-done --outcome returned, or mark the lane blocked")
+    slug = repo_slug(bus.remote)
+    bus.release()  # gh must not hold the bus checkout
+    facts = pr_facts(slug, args.pr)
+    if facts["state"] != "open":
+        raise FbError("PR #%d is %s, not open: nothing to hand over" % (args.pr, facts["state"]))
+    if not facts["files"]:
+        raise FbError("PR #%d changes no files GitHub can list" % args.pr)
+    if len(facts["files"]) > STUCK_MAX_FILES:
+        raise FbError("PR #%d changes %d files, more than %d: split it before handing it over" % (args.pr, len(facts["files"]), STUCK_MAX_FILES))
+    outside = [p for p in facts["files"] if not may_touch(p, lane, rules)]
+    if outside:
+        raise FbError("PR #%d changes files lane %s does not hold, so it is not this lane's to hand over: %s" % (args.pr, lane, ", ".join(outside[:5])))
+    reason = clean_text(args.reason, STUCK_REASON_LEN)
+    if not reason:
+        raise FbError("say why it is stuck with --reason")
+    did = {}
+
+    def change(rec, files):
+        if rec and rec["state"] in STUCK_OPEN:
+            if rec["lane"] != lane:
+                raise FbError("PR #%d is already on the fixer's list from lane %s" % (args.pr, rec["lane"]))
+            rec.update(kind=args.kind, reason=reason, attempts=max(rec["attempts"], args.attempts))
+            did["did"] = "updated"
+            add_message(files, run, lane, fixer, "note", "PR #%d is still stuck: %s" % (args.pr, reason))
+            return rec
+        rec = {"pr": args.pr, "url": facts["url"], "branch": facts["branch"], "title": facts["title"], "files": facts["files"], "lane": lane, "account": account,
+               "kind": args.kind, "reason": reason, "attempts": args.attempts, "at": now_iso(), "state": "waiting", "claimed_by": None, "claimed_at": None,
+               "fixer_note": None, "outcome": None, "resolved_at": None, "resolved_by": None}
+        did["fixer"] = reopen_lane(bus, run, fixer, lane, stuck_brief(rec), files)
+        did["did"] = "handed over"
+        return rec
+
+    rec = update_stuck(bus, run, args.pr, change, "stuck(%s): %s hands PR #%d to %s" % (run, lane, args.pr, fixer))
+    bus.sync()
+    save_lane_rules(bus, session, path)
+    bus.release()
+    github = stuck_on_github(slug, rec, run)
+    out({"pr": args.pr, "did": did.get("did"), "fixer": did.get("fixer", "told"), "account": account, "lent": len(loans_of(bus, run, lanes_of(bus, run))), "github": github,
+         "next": "Take PR #%d out of your lander's queue and leave its branch alone: its files are lent to the fixer lane until it is resolved, and the guard "
+                 "refuses edits to them here. Carry on with your next work item; a slice that needs those files waits." % args.pr})
+
+
+def fixer_session(cmd):
+    session, path, bus = lane_session(cmd)
+    if session["lane"] != fixer_lane(lanes_of(bus, session["run"])):
+        raise FbError("%s is for the fixer lane, and this is lane %s" % (cmd, session["lane"]))
+    return session, path, bus
+
+
+def stuck_numbers():
+    """The open stuck PRs of this session's run, or None when there is no session or the bus cannot be read."""
+    session = load_session()[0]
+    if not session:
+        return None
+    bus = Bus(session["remote"], session["account"])
+    try:
+        bus.sync()
+        return set(r["pr"] for r in stuck_records(bus, session["run"], open_only=True))
+    except FbError:
+        return None
+    finally:
+        bus.release()
+
+
+def cmd_stuck_list(args):
+    bus = get_bus(args)
+    if not bus.sync():
+        raise FbError("no bus on this repo yet")
+    run = pick_run(bus, args)
+    rows = stuck_records(bus, run, open_only=not args.all)
+    out({"run": run, "stuck": rows, "lent": len(loans_of(bus, run, lanes_of(bus, run)))})
+
+
+def cmd_stuck_take(args):
+    session, path, bus = fixer_session("stuck-take")
+    run, account = session["run"], session["account"]
+
+    def change(rec, files):
+        if not rec or rec["state"] not in STUCK_OPEN:
+            raise FbError("PR #%d is not on the stuck list" % args.pr)
+        if rec["state"] == "taken" and rec["claimed_by"] == account:
+            return rec
+        rec.update(state="taken", claimed_by=account, claimed_at=now_iso())
+        add_message(files, run, session["lane"], rec["lane"], "note", "The fixer lane (%s) has taken PR #%d over. Leave its branch alone until it is resolved." % (account, args.pr))
+        return rec
+
+    rec = update_stuck(bus, run, args.pr, change, "stuck(%s): %s takes PR #%d" % (run, account, args.pr))
+    bus.sync()
+    save_lane_rules(bus, session, path)
+    slug = repo_slug(bus.remote)
+    bus.release()
+    out({"pr": args.pr, "record": rec, "github": stuck_on_github(slug, rec, run),
+         "next": "git fetch origin %s and work on that branch. Its files are lent to you; fb.py stuck-widen adds one more of its lane's files. Resolve it with fb.py stuck-done." % (rec["branch"] or "<its branch>")})
+
+
+def cmd_stuck_widen(args):
+    session, path, bus = fixer_session("stuck-widen")
+    run = session["run"]
+    lanes = lanes_of(bus, run)
+    paths = [clean_path(p) for p in args.path]
+
+    def change(rec, files):
+        if not rec or rec["state"] not in STUCK_OPEN:
+            raise FbError("PR #%d is not on the stuck list" % args.pr)
+        lent = loans_of(bus, run, lanes)
+        for p in paths:
+            if not p or p.startswith("/") or ".." in p.split("/"):
+                raise FbError("bad path %r" % p)
+            if owner_of(p, lanes) != rec["lane"]:
+                raise FbError("%s belongs to lane %s, not %s, so PR #%d cannot borrow it: ask that lane with fb.py send" % (p, owner_of(p, lanes), rec["lane"], args.pr))
+            if p not in rec["files"] and p in lent:
+                raise FbError("%s is already lent for another stuck PR" % p)
+        if len(set(rec["files"]) | set(paths)) > STUCK_MAX_FILES:
+            raise FbError("that would lend more than %d files" % STUCK_MAX_FILES)
+        rec["files"] = sorted(set(rec["files"]) | set(paths))
+        add_message(files, run, session["lane"], rec["lane"], "note", "The fixer lane borrowed %s for PR #%d too." % (", ".join(paths), args.pr))
+        return rec
+
+    rec = update_stuck(bus, run, args.pr, change, "stuck(%s): widen PR #%d" % (run, args.pr))
+    bus.sync()
+    save_lane_rules(bus, session, path)
+    out({"pr": args.pr, "files": rec["files"]})
+
+
+def cmd_stuck_done(args):
+    session, path, bus = lane_session("stuck-done")
+    run, lane, account = session["run"], session["lane"], session["account"]
+    fixer = fixer_lane(lanes_of(bus, run))
+    note = clean_text(args.note, STUCK_REASON_LEN)
+
+    def change(rec, files):
+        if not rec or rec["state"] not in STUCK_OPEN:
+            raise FbError("PR #%d is not on the stuck list" % args.pr)
+        if lane not in (fixer, rec["lane"]):
+            raise FbError("PR #%d is lane %s's and the fixer's to resolve, not lane %s's" % (args.pr, rec["lane"], lane))
+        if lane != fixer and rec["state"] != "waiting":
+            raise FbError("the fixer lane (%s) has taken PR #%d and may be editing it: ask it to hand it back with fb.py send --to %s --kind request --body ..." % (rec["claimed_by"], args.pr, fixer))
+        rec.update(state="resolved", outcome=args.outcome, resolved_at=now_iso(), resolved_by=account, fixer_note=note or rec["fixer_note"])
+        if lane == fixer:
+            said = {"merged": "fixed and merged", "returned": "handed back to you", "closed": "closed"}[args.outcome]
+            kind = "request" if args.outcome == "returned" else "note"
+            add_message(files, run, lane, rec["lane"], kind, "PR #%d was %s by the fixer lane (%s)%s. Its files are yours again." % (args.pr, said, account, ": " + note if note else ""))
+        else:
+            add_message(files, run, lane, fixer, "note", "Lane %s took PR #%d back (%s)%s. Drop it." % (lane, args.pr, args.outcome, ": " + note if note else ""))
+        return rec
+
+    rec = update_stuck(bus, run, args.pr, change, "stuck(%s): PR #%d %s" % (run, args.pr, args.outcome))
+    bus.sync()
+    save_lane_rules(bus, session, path)
+    left = len(stuck_records(bus, run, open_only=True))
+    slug = repo_slug(bus.remote)
+    bus.release()
+    out({"pr": args.pr, "outcome": args.outcome, "still_stuck": left, "github": stuck_on_github(slug, rec, run)})
+
+
+def fixer_tick(bus, session, result):
+    """The fixer lane's tick: its queue, and what to do with it."""
+    run = session["run"]
+    rows = stuck_records(bus, run, open_only=True)
+    mine = [r for r in rows if r["state"] == "taken" and r["claimed_by"] == session["account"]]
+    waiting = [r for r in rows if r["state"] == "waiting"]
+    result["stuck"] = {"waiting": [r["pr"] for r in waiting], "taken_by_you": [r["pr"] for r in mine],
+                       "taken_by_others": [r["pr"] for r in rows if r["state"] == "taken" and r["claimed_by"] != session["account"]]}
+    if result["action"] != GO:
+        return
+    if mine:
+        result["instruction"] = "Carry on with PR #%d; resolve it with fb.py stuck-done before taking the next." % mine[0]["pr"]
+    elif waiting:
+        result["instruction"] = "%d stuck PR%s waiting. Take the oldest: fb.py stuck-take --pr %d." % (len(waiting), "" if len(waiting) == 1 else "s", waiting[0]["pr"])
+    elif not rows:
+        result["instruction"] = "Nothing is stuck. Run fb.py lane-state done --note \"queue empty\" and end the session: the lane is reopened, for this account first, when a PR gets stuck."
+    if result.get("main", {}).get("state") == "red":
+        result["instruction"] += " Main is red at %s; that is the steward lane's to fix, not yours." % result["main"]["sha"][:7]
+
+
+def stuck_status_lines(bus, run):
+    rows = stuck_records(bus, run, open_only=True)
+    if not rows:
+        return []
+    lines = ["", "Stuck PRs, handed to the fixer lane:", "", "| PR | Lane | Hit by | Kind | Since | Fixer | Reason |", "|---|---|---|---|---|---|---|"]
+    for r in rows:
+        lines.append("| #%d | %s | %s | %s | %s | %s | %s |" % (r["pr"], r["lane"], r["account"] or "-", r["kind"], r["at"], r["claimed_by"] or "**not taken**", r["reason"].replace("|", "/")[:120]))
+    return lines
 
 
 # Validation: the proof that lanes cannot overlap, and the gate publish goes through.
@@ -1285,6 +2285,10 @@ def validate(draft, files=None):
     for name in names:
         if not NAME_RE.match(name):
             errors.append("bad lane name: %r" % name)
+    if FIXER in names or any(l.get("fixer") for l in rows):
+        errors.append("lane name %s is taken: publish adds the fixer lane to every run itself" % FIXER)
+    if job.get("fixer_account") is not None and not NAME_RE.match(str(job.get("fixer_account"))):
+        errors.append("bad fixer account name")
     stewards = [l["name"] for l in rows if l.get("steward")]
     if len(stewards) != 1:
         errors.append("exactly one lane must be the steward (it owns everything no other lane does); found %d" % len(stewards))
@@ -1416,13 +2420,25 @@ def throughput(root=None, days=14):
     """Merged PRs per day per active author-and-lane over the last fortnight, measured with gh. None when unknown."""
     if not shutil.which("gh"):
         return None
-    proc = run_cmd(["gh", "pr", "list", "--state", "merged", "--limit", "300", "--json", "mergedAt"], cwd=root, check=False, timeout=30)
-    if proc.returncode != 0:
-        return None
     try:
-        stamps = [parse_iso(row["mergedAt"]) for row in json.loads(proc.stdout) if row.get("mergedAt")]
-    except (ValueError, KeyError):
+        slug = repo_slug(cwd_remote(root))
+    except FbError:
         return None
+    if not SLUG_RE.match(slug):
+        return None
+    stamps = []
+    for page in range(1, 4):  # REST, as main_checks: `gh pr list` is GraphQL, which cloud sessions refuse. 300 at most, as before
+        url = "repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=%d" % (slug, page)
+        proc = run_cmd(["gh", "api", url], cwd=root, check=False, timeout=30)
+        if proc.returncode != 0:
+            return None
+        try:
+            rows = json.loads(proc.stdout)
+            stamps += [parse_iso(row["merged_at"]) for row in rows if isinstance(row, dict) and row.get("merged_at")]
+        except (ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(rows, list) or len(rows) < 100:
+            break
     recent = [s for s in stamps if (utcnow() - s).days < days]
     return round(len(recent) / float(days), 2) if recent else None
 
@@ -1622,11 +2638,25 @@ def kit_files():
     return out
 
 
+FIXER_RULES = """# Lane fixer (run {run})
+
+This lane owns no paths of its own. It takes over the PRs other lanes get stuck on, so they keep building.
+
+- Read docs/fixer.md in the kit beside lane-lead.md and follow it in place of lane-lead.md's build loop. Ticking, handoffs,
+  the stop switch and lane-state work as lane-lead.md says.
+- You may edit only the files of a stuck PR on your list (`fb.py stuck-list`). They are lent to you while it is open and
+  go back to their lane when you resolve it with `fb.py stuck-done`. `fb.py stuck-widen` borrows one more of that lane's files.
+- Work on the stuck PR's own branch. Never start new features.
+- Queue empty: `fb.py lane-state done`. The lane is reopened, for this account first, when the next PR gets stuck.
+
+Done means: every PR handed to this lane is merged, closed, or handed back with a note saying what its lane must do.
+"""
+
 BOOTSTRAP = """You are the account orchestrator for lane {lane} of fast-builder run {run} on account {account}. Set up, then follow the lane brief.
 
 git fetch -q origin +refs/heads/{bus}:refs/remotes/origin/fb-bus
 mkdir -p .git/fast-builder-kit
-for f in fb.py docs/lane-lead.md docs/conductor.md; do mkdir -p ".git/fast-builder-kit/$(dirname "$f")"; git show "refs/remotes/origin/fb-bus:kit/$f" > ".git/fast-builder-kit/$f"; done
+for f in fb.py docs/lane-lead.md docs/conductor.md docs/fixer.md; do mkdir -p ".git/fast-builder-kit/$(dirname "$f")"; git show "refs/remotes/origin/fb-bus:kit/$f" > ".git/fast-builder-kit/$f"; done
 export FB="$(pwd)/.git/fast-builder-kit/fb.py"
 python3 "$FB" join --run {run} --lane {lane} --account {account}
 
@@ -1695,7 +2725,8 @@ INSTRUCTIONS = {
     PAUSE: "Finish nothing new. Save your handoff, then run fb.py wait until the run resumes.",
     DRAIN: "Finish the slice in hand, land or park it, start nothing new, save your handoff, then fb.py lane-state stopped.",
     STOP: "Stop now. Tell subagents to stop, save your handoff, run fb.py lane-state stopped, and end the session.",
-    LOST: "Another account holds this lane now. Stop work and run fb.py leave, then end the session.",
+    LOST: ("Another account holds this lane now. Stop work and tell subagents to stop. fb.py has pushed this lane's own unpushed "
+           "branches and a snapshot of the rest, and noted both in the lane's handoff (see `saved`). Then run fb.py leave and end the session."),
     FINISHED: "The run is finished. Write your end-of-run summary and end the session.",
 }
 
@@ -1724,6 +2755,8 @@ def control_action(session, path):
         else:
             bus.sync()
             action = build_tick(bus, session)["action"]
+            if action in (GO, DRAIN, PAUSE):
+                save_lane_rules(bus, session, path)  # a loan made or ended elsewhere reaches this guard within the cache's life
         write_file(cache, json.dumps({"ts": time.time(), "sha": sha, "action": action}))
         if action in (GO, DRAIN) and time.time() - session.get("last_beat", 0) >= BEAT_SECONDS:
             # A lead waiting on a long subagent runs no tick, but that subagent's tool calls come through here.
@@ -1744,6 +2777,19 @@ UNREADABLE = "bus-unreadable"  # the guard's alone: a tick cannot report it, sin
 UNREADABLE_NOTE = ("fast-builder: the bus has a file name Windows cannot check out, so this lane cannot hear a stop or send anything. Stop work "
                    "and tell a person: the listener's log names the file, and it has to come off the bus. The run itself has not been stopped.")
 GUARD_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task"
+STOP_FAILURE_MATCHER = "rate_limit|billing_error"
+OUT_OF_USAGE_ERRORS = STOP_FAILURE_MATCHER.split("|")
+# A snapshot goes up unreviewed. These go by what a file is, whatever it is called otherwise. SECRET_NAME_RE is only a name,
+# so a source file is let through: SecretaryService.ts and CredentialForm.tsx are work, and leaving them out strands it.
+SECRET_RE = re.compile(r"""(?ix) (?:^|/)\.env(?:$|[./]) | \.env$ | (?:^|/)\.envrc$ | (?:^|/)\.dev\.vars$ | \.(?:pem|key|p12|pfx|jks|keystore|tfvars|tfstate)$
+    | (?:^|/)id_(?:rsa|dsa|ecdsa|ed25519) | (?:^|/)(?:\.git-credentials|[._]netrc|\.npmrc|\.pypirc|\.pgpass|auth\.json)$ | (?:^|/)(?:secrets?|credentials?)(?:/|\.[^/]*$|$)
+    | (?:^|/)\.(?:kube|aws|ssh|gnupg)/ | settings\.local\.json$ | (?:^|/)\.claude/worktrees/""")
+SECRET_NAME_RE = re.compile(r"(?i)(?:^|/)[^/]*(?:secret|credential|service[-_]?account)[^/]*$")
+SOURCE_RE = re.compile(r"(?i)\.(?:ts|tsx|js|jsx|mjs|cjs|py|rb|go|java|kt|rs|php|swift|cs|c|h|cpp|vue|svelte|css)$")
+WIP_MAX_BYTES = 50000000  # GitHub refuses a whole push for one file over 100 MB, and warns at 50
+WIP_NAMES_SHOWN = 15
+LIVE_BEATS = ("working", "claimed")
+STOP_FAILURE_LOCK_SECONDS = 45
 SHELL_TOOLS = ("Bash", "PowerShell")  # Claude Code can offer PowerShell on Windows with no change on this computer
 # is_simple reads a command as a POSIX shell would. PowerShell ends a string at \" or a curly quote where that sees one going
 # on, and a lone carriage return ends a line there, so a halted lane's PowerShell gets no character that could start
@@ -1789,6 +2835,9 @@ def hook_guard(payload):
     session, path = load_session(cwd)
     if not session:
         return
+    if payload.get("session_id") and not session.get("claude_session"):  # join starts a new file, so this is the lane's own
+        session["claude_session"] = payload["session_id"]
+        save_session(path, session)
     try:
         guard_lane_call(payload, cwd, session, path)
     except Exception as exc:
@@ -1831,7 +2880,13 @@ def guard_lane_call(payload, cwd, session, path):
     if writes:
         rel = repo_relative(target, cwd, path)
         if rel and not may_touch(rel, session["lane"], lanes):
-            deny("fast-builder: %s belongs to lane %s, not %s. Ask for it with: fb.py send --to %s --kind request --body ..." % (rel, owner_of(rel, lanes), session["lane"], owner_of(rel, lanes)))
+            holder = holder_of(rel, lanes)
+            if holder == ON_HOLD:
+                deny("fast-builder: %s is changed by a stuck PR waiting for the fixer lane, so nobody edits it until the fixer takes the PR. Take the next work item that does not need it." % rel)
+            elif holder != owner_of(rel, lanes):
+                deny("fast-builder: %s is lent to lane %s while a stuck PR that changes it is fixed, so lane %s leaves it alone until then. Take the next work item that does not need it." % (rel, holder, session["lane"]))
+            else:
+                deny("fast-builder: %s belongs to lane %s, not %s. Ask for it with: fb.py send --to %s --kind request --body ..." % (rel, holder, session["lane"], holder))
         return
     if PUSH_BASH.search(command):
         bad = out_of_lane(cwd, session, lanes)
@@ -1915,7 +2970,7 @@ def hook_stop(payload):
         return
     session["stop_blocks"] = count + 1
     save_session(path, session)
-    print(json.dumps({"decision": "block", "reason": "Lane %s is not finished and this run is on autopilot. Run fb.py tick and take the next work item. Waiting on CI: fb.py wait. Finished: fb.py lane-state done. Everything left is blocked: fb.py lane-state blocked." % session["lane"]}))
+    print(json.dumps({"decision": "block", "reason": "Lane %s is not finished and this run is on autopilot. Run fb.py tick and take the next work item. CI is your lander's job, not a reason to stop: start the next slice, and fb.py wait only while subagents run. Out of work: follow Finishing in lane-lead.md, which takes the plan's Overflow and then asks the conductor and waits for its answer, rather than ending here. Finished that way: fb.py lane-state done. Everything left is blocked: fb.py lane-state blocked." % session["lane"]}))
 
 
 def hook_session_start(payload):
@@ -2017,14 +3072,88 @@ def alive(pid):
 def work_clone(remote, run, lane, base):
     """A private clone per lane, on the run's base branch: lanes never share a checkout, and no checkout belongs to
     another OS user."""
-    key = hashlib.sha1(remote.encode()).hexdigest()[:10]
-    path = os.path.join(CACHE_DIR, "work", key, "%s-%s" % (run, lane))
+    path = clone_path(remote, run, lane)
     if not os.path.isdir(os.path.join(path, ".git")):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         git(["clone", "-q", "--branch", base, remote, path], timeout=900)
     else:
         git(["fetch", "-q", "origin"], cwd=path, timeout=300)  # a restarted lane keeps its branch and work
     return path
+
+
+def clone_path(remote, run, lane):
+    return os.path.join(CACHE_DIR, "work", hashlib.sha1(remote.encode()).hexdigest()[:10], "%s-%s" % (run, lane))
+
+
+def transcript_dirs(folder):
+    """Where Claude Code keeps the transcripts of sessions run in folder, named for the folder with everything but letters
+    and digits made a dash. Every turn and every subagent's step lands there, so it moves while a lead works even if the
+    lead itself calls nothing for an hour. A long name is cut and given a suffix, so that one is found by its start."""
+    base = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude"), "projects")
+    found = []
+    for path in sorted(set([folder, os.path.realpath(folder)])):
+        name = re.sub(r"[^A-Za-z0-9]", "-", path)
+        if os.path.isdir(os.path.join(base, name)):
+            found.append(os.path.join(base, name))
+        elif len(name) > 200:
+            found += [p for p in globlib.glob(os.path.join(globlib.escape(base), globlib.escape(name[:200]) + "*")) if os.path.isdir(p)]
+    return found
+
+
+def last_activity(remote, run, lane):
+    """When anything of this lane's last moved: its session transcripts, subagents' included, its log, or its clone's git,
+    worktrees' too. A hung process moves none of them. None if nothing can be read."""
+    folder = clone_path(remote, run, lane)
+    git_dir = os.path.join(folder, ".git")
+    paths = [lane_log(run, lane), os.path.join(git_dir, "index"), os.path.join(git_dir, "HEAD"), os.path.join(git_dir, "logs", "HEAD")]
+    paths += globlib.glob(os.path.join(globlib.escape(git_dir), "worktrees", "*", "index")) + globlib.glob(os.path.join(globlib.escape(git_dir), "worktrees", "*", "logs", "HEAD"))
+    for top in transcript_dirs(folder):
+        for root, _, names in os.walk(top):
+            paths += [os.path.join(root, name) for name in names]
+    newest = 0.0
+    for path in paths:
+        try:
+            newest = max(newest, os.path.getmtime(path))
+        except OSError:
+            pass
+    return newest or None
+
+
+def vouch(bus, account):
+    """Speak for this listener's own lanes whose process is alive and working, so that a lead blocked on long subagents, or
+    one whose pushes keep timing out on a loaded computer, is not freed for going quiet. Only a joined, working claim of
+    this account's, only a process proved to be ours, and only while something of the lane has moved lately: a hung one
+    is still freed. A lead unheard past VOUCH_MAX_MINUTES is not spoken for at all."""
+    due = {}
+    for key, child in (read_json(children_path()) or {}).items():
+        run, _, lane = key.partition("/")
+        if child.get("remote") != bus.remote or not (RUN_RE.match(run) and NAME_RE.match(lane)):
+            continue
+        claim, beat = bus.doc("runs/%s/claims/%s.json" % (run, lane)), beat_of(bus, run, lane)
+        if claim.get("account") != account or not claim.get("session") or beat.get("status") != "working":
+            continue
+        if not VOUCH_AFTER_MINUTES <= age_minutes(beat.get("at")) < VOUCH_MAX_MINUTES:
+            continue
+        held = bus.doc("runs/%s/alive/%s.json" % (run, lane))
+        if held.get("session") == claim.get("session") and abs(age_minutes(held.get("at"))) * 60 < VOUCH_SECONDS:
+            continue
+        seen = last_activity(bus.remote, run, lane) if child_state(child) == "ours" else None
+        if seen and time.time() - seen < VOUCH_ACTIVE_MINUTES * 60:
+            due[(run, lane)] = claim["session"]
+    if not due:
+        return
+
+    def mutate():
+        files = {}
+        for (run, lane), token in due.items():
+            claim = bus.doc("runs/%s/claims/%s.json" % (run, lane))
+            if claim.get("account") == account and claim.get("session") == token and beat_of(bus, run, lane).get("status") == "working":
+                files["runs/%s/alive/%s.json" % (run, lane)] = dumps({"account": account, "session": token, "at": now_iso()})
+        return files
+    try:
+        bus.commit(mutate, "alive: %s" % account)
+    except FbError:
+        pass  # a vouch that cannot land is one the next pass tries again
 
 
 def process_start(pid):
@@ -2147,7 +3276,9 @@ def launch_lane(bus, repo_cfg, run, lane, account, attempt=0):
     bus.sync()
     start_joining_clock(bus, run, lane, account)
     os.makedirs(os.path.join(HOME_DIR, "logs"), exist_ok=True)
-    log = open(os.path.join(HOME_DIR, "logs", "%s-%s.log" % (run, lane)), "a")
+    log_path = lane_log(run, lane)
+    log_from = os.path.getsize(log_path) if os.path.exists(log_path) else 0  # where this session's words start: the log is appended to
+    log = open(log_path, "a")
     rest = ["--model", job.get("lane_model", "opus"), "--permission-mode", repo_cfg.get("permission_mode", "auto"), "--permission-prompts", "none", "--name", "fb %s %s" % (run, lane)]
     if os.path.isdir(plugin_copy()):
         rest += ["--plugin-dir", plugin_copy()]
@@ -2166,9 +3297,52 @@ def launch_lane(bus, repo_cfg, run, lane, account, attempt=0):
         if prompt is not None:
             stdin.close()
     children = read_json(children_path()) or {}
-    children["%s/%s" % (run, lane)] = {"pid": proc.pid, "started": process_start(proc.pid), "remote": bus.remote, "attempt": attempt, "at": now_iso()}
+    children["%s/%s" % (run, lane)] = {"pid": proc.pid, "started": process_start(proc.pid), "remote": bus.remote, "attempt": attempt, "at": now_iso(), "log_from": log_from}
     write_file(children_path(), dumps(children))
     return proc.pid
+
+
+def lane_log(run, lane):
+    return os.path.join(HOME_DIR, "logs", "%s-%s.log" % (run, lane))
+
+
+def lane_said(child, run, lane):
+    """What a lane's last session printed. Only from where its launch began, since earlier sessions wrote to the same log.
+    An entry from before log_from was recorded gets only the very end, and only if the log was written after it started."""
+    path = lane_log(run, lane)
+    try:
+        with open(path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if isinstance(child.get("log_from"), int):
+                start = child["log_from"] if child["log_from"] <= size else 0  # a log cut short since: all of it is newer
+                start = max(start, size - LOG_TAIL_BYTES)
+            else:
+                if os.path.getmtime(path) < parse_iso(child.get("at")).timestamp():
+                    return ""
+                start = max(0, size - 2048)
+            handle.seek(start)
+            return handle.read().decode("utf-8", "replace")
+    except (OSError, TypeError, ValueError):
+        return ""
+
+
+def ran_dry(bus, run, lane, account, limit):
+    """A lane's session said its account is out of usage. Nothing could restart it, so the lane goes back at once, not to
+    this account, and the account is offered no lane until its limit resets. lane None: only mark the account."""
+    back = ", back %s" % limit["until"] if limit.get("until") else ""
+    why = "freed: %s ran out of usage (%s%s)" % (account, limit.get("said", "usage limit"), back)
+
+    def mutate():
+        files = dry_files(bus, account, limit)
+        if lane:
+            claim, beat = bus.doc("runs/%s/claims/%s.json" % (run, lane)), beat_of(bus, run, lane)
+            if claim.get("account") == account and beat.get("status") in LIVE_BEATS:
+                files.update(lost_lane(bus, run, lane, account))
+                files["runs/%s/claims/%s.json" % (run, lane)] = None
+                files["runs/%s/beats/%s.json" % (run, lane)] = dumps({"at": now_iso(), "status": "open", "account": None, "note": why[:200]})
+                add_message(files, run, account, "all", "note", "Lane %s %s." % (lane, why))
+        return files
+    bus.commit(mutate, "out of usage(%s): %s" % (run, account))
 
 
 def stated_status(text):
@@ -2342,8 +3516,9 @@ def supervise(bus, repo_cfg, account, stops_only=False):
     stops_only: just the second half, for before conducting, which must come first for the restarts."""
     children = read_json(children_path()) or {}
     changed = False
-    for key, child in list(children.items()):
-        if child.get("remote") != bus.remote:
+    for key in list(children):
+        child = children.get(key)  # from the dict as it is now: a restart below reads it back from disk
+        if not isinstance(child, dict) or child.get("remote") != bus.remote:
             continue
         run, lane = key.split("/", 1)
         action = run_state(bus, run)["action"]
@@ -2369,11 +3544,29 @@ def supervise(bus, repo_cfg, account, stops_only=False):
             continue
         status = beat_of(bus, run, lane).get("status")
         claim = bus.doc("runs/%s/claims/%s.json" % (run, lane))
-        del children[key]
-        changed = True
+        ours = status == "working" and claim.get("account") == account
+        if not child.get("exited"):
+            child["exited"] = time.time()
+            changed = True
+            # The CLI's own last words, not anything earlier: a lead's summary may quote a limit message
+            limit = usage_limit("\n".join([line for line in lane_said(child, run, lane).splitlines() if line.strip()][-3:]))
+            if limit:  # no restart can work, and every one would print the same thing again
+                child["dry"] = limit
+        if child.get("dry"):  # kept until it lands: the log is the only evidence, and the next pass reads no further than this
+            try:
+                ran_dry(bus, run, lane if ours else None, account, child["dry"])
+            except FbError:
+                continue
+            del children[key]
+            changed = True
+            continue
         lived = age_minutes(child.get("at"))
         attempt = 0 if STALE_MINUTES <= lived < float("inf") else child.get("attempt", 0)  # the cap is for sessions that die young, not for a lane that restarts at its context limit
-        ours = status == "working" and claim.get("account") == account
+        wait = RESTART_BACKOFF_SECONDS * 2 ** (attempt - 1) if attempt else 0
+        if ours and attempt < MAX_RESTARTS and time.time() - child["exited"] < wait:
+            continue  # an outage that killed it kills a restart too, and restarts are few
+        del children[key]
+        changed = True
         if ours and attempt < MAX_RESTARTS:
             write_file(children_path(), dumps(children))
             try:
@@ -2391,24 +3584,73 @@ def supervise(bus, repo_cfg, account, stops_only=False):
         write_file(children_path(), dumps(children))
 
 
-def pick_lane(bus, run, account):
+def pick_lane(bus, run, account, skip=()):
     """The lane this account should take now, if any. A lane freed from an account that went quiet or stopped is fair
     game for an account already in the run; a fresh lane is not, so one account never ends up carrying a whole run.
-    A lane this account just lost to going quiet is neither: it probably has no usage left to run it with."""
+    A lane this account just lost to going quiet is neither: it probably has no usage left to run it with. An account that
+    said it has none gets no lane at all, or it would start one, stop at once and free it, one lane after another.
+    skip: lanes this pass freed itself, which go to whichever listener sees them next, never straight back to this one.
+    No account holds more than the run's lane cap."""
+    if out_of_usage(bus, account) or too_old(bus, run):
+        return None
     table = lane_table(bus, run)
-    open_lanes = [r["lane"] for r in table if r["account"] is None and not cooling(bus, run, r["lane"], account)]
+    open_lanes = [r["lane"] for r in table if r["account"] is None and r["status"] not in ("done", "blocked") and r["lane"] not in skip
+                  and not cooling(bus, run, r["lane"], account) and not fixer_kept_for(bus, run, r["lane"], account)]
     if not open_lanes:
         return None
-    if not [r for r in table if r["account"] == account]:
+    held = [r for r in table if r["account"] == account]
+    if not held:
         return open_lanes[0]
-    freed = [r["lane"] for r in table if r["lane"] in open_lanes and r["status"] == "open" and beat_of(bus, run, r["lane"])]
-    return freed[0] if freed else None
+    live = [r for r in held if r["status"] in LIVE_BEATS]  # a lane marked done keeps its claim and costs nothing
+    if len(live) >= lane_cap(bus, run):
+        return None
+    freed = [r for r in table if r["lane"] in open_lanes and r["status"] == "open" and beat_of(bus, run, r["lane"])]
+    # A second lane doubles how fast this account runs dry, so one with no lane gets the first go at it.
+    ready = [r["lane"] for r in freed if not live or abs(age_minutes(r["beat"])) >= SPREAD_MINUTES or not other_takers(bus, run, r["lane"], account)]
+    return ready[0] if ready else None
+
+
+def lane_cap(bus, run):
+    cap = bus.doc("runs/%s/job.json" % run).get("lane_cap")
+    return cap if isinstance(cap, int) and not isinstance(cap, bool) and 1 <= cap <= 20 else DEFAULT_LANE_CAP
+
+
+def version_tuple(text):
+    parts = re.findall(r"\d+", str(text or ""))[:4]
+    return tuple(int(p) for p in parts) if parts else (0,)
+
+
+def too_old(bus, run):
+    """Whether this copy is older than the run asks for. An older copy frees and takes lanes by older rules, which is how
+    one account out of usage ended up holding a whole run."""
+    return version_tuple(VERSION) < version_tuple(bus.doc("runs/%s/job.json" % run).get("min_version"))
+
+
+def other_takers(bus, run, lane, account):
+    """Listeners besides this account that could take this lane now and hold none in the run: heard from lately, able to
+    run lanes where this run runs them, not out of usage, not cooling on this lane, and new enough for the run."""
+    job = bus.doc("runs/%s/job.json" % run)
+    holders = set(r["account"] for r in lane_table(bus, run) if r["account"] and r["status"] in LIVE_BEATS)
+    found = []
+    for name in bus.listdir("listeners"):
+        who = name[:-5]
+        if not name.endswith(".json") or who == account or who in holders or not NAME_RE.match(who):
+            continue
+        doc = bus.doc("listeners/" + name)
+        if abs(age_minutes(doc.get("at"))) >= LISTENER_LIVE_MINUTES:
+            continue
+        if not (doc.get("local", True) if job.get("where", "cloud") == "local" else doc.get("cloud", True) and doc.get("routine")):
+            continue
+        if out_of_usage(bus, who) or cooling(bus, run, lane, who) or version_tuple(doc.get("version")) < version_tuple(job.get("min_version")):
+            continue
+        found.append(who)
+    return found
 
 
 def claim_picked(bus, run, lane, account):
     second = any(r["account"] == account for r in lane_table(bus, run))
     try:
-        return claim_lane(bus, run, account, lane, allow_second=second) == lane
+        return claim_lane(bus, run, account, lane, allow_second=second, cap=lane_cap(bus, run)) == lane
     except Taken:
         return False
 
@@ -2421,7 +3663,16 @@ def start_lane(bus, repo_cfg, run, lane, account, memory, budget):
     if job.get("where", "cloud") == "local":
         if time.time() - failed.get(run, 0) < WAKE_SECONDS:  # a lane that cannot start must not churn the bus
             return []
-        if not repo_cfg.get("local", True) or not claim_picked(bus, run, lane, account):
+        if not repo_cfg.get("local", True):
+            return []
+        dry = any(dry_pending(c) for c in (read_json(children_path()) or {}).values())
+        busy = "a lane here said this account is out of usage, and the bus has not heard it yet" if dry else no_room_here(load_config())
+        if busy:  # unclaimed, so a listener on another computer can have it meanwhile
+            said = memory.get("held") == busy
+            memory["held"] = busy
+            return [] if said else [{"did": "held", "run": run, "lane": lane, "why": busy}]
+        memory.pop("held", None)
+        if not claim_picked(bus, run, lane, account):
             return []
         try:
             return [{"did": "launch", "run": run, "lane": lane, "where": "local", "pid": launch_lane(bus, repo_cfg, run, lane, account)}]
@@ -2472,6 +3723,40 @@ def start_lane(bus, repo_cfg, run, lane, account, memory, budget):
     return [action]
 
 
+def dry_pending(child):
+    """Whether a lane here said its account is out and the bus may not know yet. Only until the reset it gave, or for the
+    cooldown without one: the entry can outlive its repo, or wait on a paused run, and must not hold every lane forever."""
+    limit = child.get("dry") if isinstance(child, dict) else None
+    if not isinstance(limit, dict):
+        return False
+    if limit.get("until"):
+        return bool(dry_until(limit))
+    try:
+        return time.time() - float(child.get("exited") or 0) < COOLDOWN_MINUTES * 60
+    except (TypeError, ValueError):
+        return False
+
+
+def no_room_here(config):
+    """Why this computer should start no more local lanes now, or None. Lanes on one computer share it: three OS users with
+    four lanes each pushed the load to 35 on 14 cores, git timed out a thousand times, and healthy lanes went quiet and were
+    freed. Counts this OS user's live lanes across every repo, and the load of the whole computer."""
+    cap = config.get("max_local_lanes", DEFAULT_MAX_LOCAL_LANES)
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+        live = [k for k, c in (read_json(children_path()) or {}).items() if isinstance(c, dict) and isinstance(c.get("pid"), int) and child_state(c) != "gone"]
+        if len(live) >= cap:
+            return "%d local lanes already running here, the most this OS user runs (max_local_lanes)" % len(live)
+    per_cpu = config.get("max_load_per_cpu", LOAD_PER_CPU)
+    if isinstance(per_cpu, (int, float)) and not isinstance(per_cpu, bool) and per_cpu > 0 and hasattr(os, "getloadavg"):
+        try:
+            load, cores = os.getloadavg()[1], os.cpu_count() or 1
+        except OSError:
+            return None
+        if load > per_cpu * cores:
+            return "this computer's load is %.0f on %d cores, over max_load_per_cpu %s" % (load, cores, per_cpu)
+    return None
+
+
 def release_lane(bus, run, lane, account, reason, cool=False):
     """Give a lane back, so the next listener can take it. cool: and not to this account, for the cooldown."""
     text = "Could not start lane %s: %s" % (lane, reason)
@@ -2495,27 +3780,36 @@ def poll_repo(remote, repo_cfg, account, heads, launch=True):
     sha = bus.head()
     actions = []
     last = heads.setdefault(remote, {})  # here and not at the end: a pass that dies must still remember its wake
-    beat_due = time.time() - last.get("beat", 0) > 3600
+    beat_due = time.time() - last.get("beat", 0) > LISTENER_BEAT_SECONDS  # often enough to tell a listener gone from one with no lane
     conduct_due = time.time() - last.get("conduct", 0) > 300
     if not sha or (sha == last.get("sha") and not beat_due and not conduct_due and not (read_json(children_path()) or {})):
         return actions
     bus.sync()
+    freed = {}
     if conduct_due:  # before restarts: a dead lane it frees must not be restarted there and started again below
         supervise(bus, repo_cfg, account, stops_only=True)  # and after stops: asking gh can take a minute
         asked = {}
         for run in active_runs(bus):
+            if too_old(bus, run):
+                try:
+                    post_once(bus, run, account, "%s's listener runs fast-builder %s, older than run %s needs, so it takes no lanes there and does not conduct it. Update the plugin on %s and run /fast-builder:listen again." % (account, VERSION, run, account))
+                except FbError:
+                    pass
+                continue
             try:
                 report = conduct(bus, run, account, asked=asked)
             except Exception as exc:  # one bad run must not cost another run's stop
                 actions.append({"did": "conduct-failed", "run": run, "error": repr(exc)[:200]})
                 continue
+            freed[run] = report["freed"]
             if report["freed"] or report["finished"]:
                 actions.append(dict(report, did="conduct"))
     supervise(bus, repo_cfg, account)  # before any wake: those run one Haiku call at a time, and a stop must not wait
+    vouch(bus, account)
     budget = {"calls": PASS_CALLS}
     for run in sorted(active_runs(bus), key=lambda r: last.get("woke", {}).get(r, 0)):  # or a failing walk starves all but the first
         if launch and run_state(bus, run)["action"] == GO:
-            pick = pick_lane(bus, run, account)
+            pick = pick_lane(bus, run, account, skip=freed.get(run, ()))
             if pick:
                 actions += start_lane(bus, repo_cfg, run, pick, account, last, budget)
                 if actions and actions[-1].get("sync_failed"):  # the checkout is not one to read: the next pass syncs again
@@ -2751,6 +4045,13 @@ def load_listener(domain):
     raise FbError("launchctl bootstrap failed: %s" % (proc.stderr or proc.stdout).strip()[:300])
 
 
+def kit_older(bus):
+    """Whether the bus's kit is a copy older than this one. A kit with no version to read is left alone: a person or a
+    publish may have put it there on purpose."""
+    found = re.search(r'^VERSION = "([0-9.]{1,20})"', bus.read("kit/fb.py") or "", re.M)
+    return bool(found) and version_tuple(found.group(1)) < version_tuple(VERSION)
+
+
 def announce_listener(bus, account, doc, proved=False):
     """Say this account is listening, and put the kit on the bus so its routine can poll before any run exists. A routine
     nothing has just `proved` never replaces the one on the bus: the config can be the stale side of the two."""
@@ -2760,7 +4061,7 @@ def announce_listener(bus, account, doc, proved=False):
         if not proved and isinstance(kept, str) and BUS_TRIGGER_RE.match(kept):
             doc["routine"] = kept
         files = {"listeners/%s.json" % account: dumps(doc)}
-        if not bus.exists("kit/fb.py"):
+        if not bus.exists("kit/fb.py") or kit_older(bus):  # cloud lanes run the bus's copy
             files.update(kit_files())
         return files
     bus.commit(mutate, "listener: %s" % account)
@@ -2791,6 +4092,10 @@ def listen_install(args):
     cloud = held.get("cloud") is not False if args.cloud is None else args.cloud
     local = held.get("local") is not False if args.local is None else args.local
     config["repos"][slug] = {"remote": remote, "permission_mode": mode, "cloud": cloud, "local": local, "routine_id": routine}
+    if args.max_local_lanes is not None:  # this computer's, so for every repo: 0 means no limit
+        config["max_local_lanes"] = args.max_local_lanes
+    if args.max_load_per_cpu is not None:
+        config["max_load_per_cpu"] = args.max_load_per_cpu
     save_config(config)
     script = os.path.join(HOME_DIR, "fb.py")
     os.makedirs(HOME_DIR, exist_ok=True)
@@ -2872,7 +4177,8 @@ def cmd_draft(args):
     draft = args.dir or tempfile.mkdtemp(prefix="fb-draft-")
     job = {"run": run, "repo": slug, "code": code.upper(), "stamp": today.strftime("%m-%d-%y"), "kicked_off": now_iso(), "goal": args.goal,
            "accounts": args.accounts or 0, "max_accounts": max_accounts, "where": args.where or "cloud", "autopilot": args.autopilot or "full",
-           "plan_file": plan_file, "deadline": args.deadline, "base": args.base or default_branch(), "created_by": bus.account, "lane_model": args.lane_model, "sizing": ""}
+           "plan_file": plan_file, "deadline": args.deadline, "base": args.base or default_branch(), "created_by": bus.account, "lane_model": args.lane_model, "sizing": "",
+           "min_version": VERSION, "lane_cap": args.lane_cap or DEFAULT_LANE_CAP, "fixer_account": args.fixer_account}
     write_file(os.path.join(draft, "job.json"), dumps(job))
     out({"draft": draft, "run": run, "plan_file": plan_file, "max_accounts": max_accounts, "where": job["where"], "autopilot": job["autopilot"]})
 
@@ -2935,11 +4241,18 @@ def cmd_publish(args):
         if bus.exists("runs/%s/job.json" % run):
             raise Taken("run %s already exists" % run)
         prefix = "runs/%s/" % run
-        files = {prefix + "job.json": read_text(os.path.join(args.draft, "job.json")), prefix + "lanes.json": read_text(os.path.join(args.draft, "lanes.json")),
+        lanes = read_json(os.path.join(args.draft, "lanes.json"))
+        lanes["lanes"].append({"name": FIXER, "fixer": True, "owns": [], "modules": [], "digits": []})
+        files = {prefix + "job.json": read_text(os.path.join(args.draft, "job.json")), prefix + "lanes.json": dumps(lanes),
+                 prefix + "lanes/%s.md" % FIXER: FIXER_RULES.format(run=run),
+                 prefix + "beats/%s.json" % FIXER: dumps({"at": now_iso(), "status": "done", "account": None, "note": "nothing stuck yet"}),
                  prefix + job["plan_file"]: read_text(os.path.join(args.draft, job["plan_file"])),
-                 prefix + "control.json": dumps({"state": "running", "reason": "kickoff", "by": bus.account, "at": now_iso()})}
+                 prefix + "control.json": dumps({"state": "running", "reason": "kickoff", "by": bus.account, "at": now_iso()}),
+                 prefix + "desk.json": dumps({"account": bus.account, "computer": socket.gethostname(), "since": now_iso()})}
         for name in os.listdir(os.path.join(args.draft, "lanes")):
-            files[prefix + "lanes/" + name] = read_text(os.path.join(args.draft, "lanes", name))
+            files.setdefault(prefix + "lanes/" + name, read_text(os.path.join(args.draft, "lanes", name)))
+        if NAME_RE.match(str(job.get("fixer_account"))):
+            files[prefix + FIXER_FILE] = dumps({"account": job["fixer_account"], "at": now_iso(), "pinned": True})
         files.update(kit_files())
         settings = bus.doc("settings.json") or {"format": FORMAT}
         settings["max_accounts"] = job["max_accounts"]
@@ -2978,7 +4291,11 @@ def cmd_join(args):
     bus.account = account
     if not bus.sync():
         raise FbError("no bus on this repo yet")
+    if args.lane in (None, "any", "<any open lane>") and out_of_usage(bus, account):
+        raise FbError("%s ran out of usage at %s, so it is offered no lanes: name one with --lane, or have a person run resume" % (account, out_of_usage(bus, account)))
     run = pick_run(bus, argparse.Namespace(run=None if args.run in (None, "any") else args.run))
+    if too_old(bus, run):
+        raise FbError("run %s needs fast-builder %s or later, and this is %s: update the plugin first" % (run, re.sub(r"[^0-9.]", "", str(bus.doc("runs/%s/job.json" % run).get("min_version")))[:20], VERSION))
     lane = None if args.lane in (None, "any", "<any open lane>") else args.lane
     if lane and not NAME_RE.match(lane):
         raise FbError("bad lane name")
@@ -2996,7 +4313,7 @@ def cmd_join(args):
         raise FbError("join from inside a clone of the repo")
     announce_join(bus, run, lane, account, token, open_route(account, claim.get("where")))
     save_session(path, {"run": run, "lane": lane, "account": account, "remote": bus.remote, "autopilot": job.get("autopilot"), "base": job.get("base", "main"), "joined": now_iso(), "token": token})
-    write_file(os.path.join(os.path.dirname(path), "lanes.json"), dumps(lanes_of(bus, run)))
+    write_file(os.path.join(os.path.dirname(path), "lanes.json"), dumps(lane_rules(bus, run)))
     print("JOINED run=%s lane=%s account=%s where=%s autopilot=%s" % (run, lane, account, claim.get("where"), job.get("autopilot")))
     print("\n--- LANE RULES (binding) ---\n")
     print(bus.read("runs/%s/lanes/%s.md" % (run, lane), ""))
@@ -3013,10 +4330,47 @@ def is_steward(bus, run, lane):
 def answers_conductor(bus, session, holder):
     """Whether this lane reads the conductor's inbox: the lease holder's does, or the steward's when the holder has no live
     lane in this run. A listener holds the lease as long as it runs, even on an account with no usage left or whose lane
-    is done, and no session of its own would ever read a request. If both read, the first to mark it read has it."""
+    is done, and no session of its own would ever read a request. When neither has a live lane, as when the steward has
+    stopped or waits on a person, every live lane reads: a lane asking what next must not wait an hour on nobody. If
+    several read, the first to mark it read has it."""
     if holder == session["account"]:
         return True
-    return is_steward(bus, session["run"], session["lane"]) and not any(r["account"] == holder and lane_is_live(bus, session["run"], r["lane"]) for r in lane_table(bus, session["run"]))
+    run, table = session["run"], lane_table(bus, session["run"])
+    if any(r["account"] == holder and lane_is_live(bus, run, r["lane"]) for r in table):
+        return False
+    if is_steward(bus, run, session["lane"]):
+        return True
+    return not any(is_steward(bus, run, r["lane"]) and lane_is_live(bus, run, r["lane"]) for r in table)
+
+
+def keep_lost_work(bus, session, path):
+    """A lane that lost its claim pushes what it has before it stops, so the account now on the lane can start from it
+    rather than rebuild it: its own unpushed branches, and a snapshot of the rest of its own files, as when an account runs
+    out. It costs no tokens, runs once per session, and says what it did in the lane's handoff. Returns what it saved."""
+    run, lane, account = session["run"], session["lane"], session["account"]
+    if session.get("lost_saved") or bus.doc("runs/%s/claims/%s.json" % (run, lane)).get("account") == account:
+        return None  # a later session of this same account has it, in this same clone, with everything here
+    session["lost_saved"] = True
+    save_session(path, session)
+    bus.release()  # a large push should not keep this account's other lanes off the bus
+    try:
+        saved = save_snapshot(session, path, read_json(os.path.join(os.path.dirname(path), "lanes.json")), why="another account took the lane")
+    except Exception as exc:  # whatever is wrong with the lane's files, it still has to stop
+        saved = {"failed": str(exc)[:200]}
+    if not any(saved.get(k) for k in ("branch", "pushed", "held", "left", "failed")):
+        return saved
+
+    def mutate():
+        handoff = "runs/%s/handoffs/%s.md" % (run, lane)
+        files = {handoff: (bus.read(handoff) or "") + snapshot_note(account, saved, "%s lost this lane at %s" % (account, now_iso()))}
+        if bus.doc("runs/%s/claims/%s.json" % (run, lane)).get("account") not in (None, account) and (saved.get("branch") or saved.get("pushed")):
+            add_message(files, run, account, lane, "note", "%s left unfinished work on this lane when it lost it. The lane's handoff says where." % account)
+        return files
+    try:
+        bus.commit(mutate, "handoff(%s): %s lost %s" % (run, account, lane))
+    except FbError:
+        pass  # what was pushed stays pushed: only the note did not land
+    return saved
 
 
 def cmd_tick(args):
@@ -3024,6 +4378,12 @@ def cmd_tick(args):
     bus.sync()
     result = build_tick(bus, session)
     remember_control(path, result["action"])
+    if result["action"] in (GO, DRAIN, PAUSE):
+        save_lane_rules(bus, session, path)  # what stuck PRs lent or gave back since the last tick reaches this lane's guard
+    if result["action"] == LOST:
+        saved = keep_lost_work(bus, session, path)
+        if saved:
+            result["saved"] = {k: saved.get(k) for k in ("branch", "pushed", "held", "failed") if saved.get(k)}
     if result["action"] in (GO, DRAIN, PAUSE) and (time.time() - session.get("last_beat", 0) >= BEAT_SECONDS or args.note):
         # Before conducting: a lane's own quiet spell must not get it freed by its own tick.
         session["note"] = args.note or session.get("note", "")
@@ -3040,6 +4400,8 @@ def cmd_tick(args):
     result["main"] = main_view(bus, session["run"])  # after conducting: it may just have learned this
     if result["main"]["state"] == "red" and result["action"] == GO:
         result["instruction"] = (MAIN_RED_STEWARD if is_steward(bus, session["run"], session["lane"]) else MAIN_RED_OTHER) % result["main"]["sha"][:7]
+    if session["lane"] == fixer_lane(lanes_of(bus, session["run"])):
+        fixer_tick(bus, session, result)
     if result["inbox"]:
         session["seen"] = (session.get("seen", []) + [m["id"] for m in result["inbox"]])[-1000:]
     session["stop_blocks"] = 0
@@ -3089,8 +4451,17 @@ def leave_session(path):
 
 def cmd_leave(args):
     session, path, bus = need_session()
+    saved = None
+    try:
+        if bus.sync() and build_tick(bus, session)["action"] == LOST:  # a lead told by its guard may come straight here
+            saved = keep_lost_work(bus, session, path)
+    except FbError:
+        pass  # leaving must always work
     leave_session(path)
-    out({"left": session["lane"], "run": session["run"]})
+    result = {"left": session["lane"], "run": session["run"]}
+    if saved:
+        result["saved"] = {k: saved.get(k) for k in ("branch", "pushed", "held", "failed") if saved.get(k)}
+    out(result)
 
 
 def cmd_wait(args):
@@ -3125,6 +4496,7 @@ def cmd_wait(args):
                     out({"woke": "resumed", "action": GO})
                     return
         except Lost:
+            keep_lost_work(bus, session, path)
             out({"woke": "lost", "action": LOST})
             return
         except FbError:
@@ -3146,6 +4518,40 @@ def cmd_send(args):
     frm = args.frm or (session["lane"] if session else account_name(args))
     post(bus, run, frm, args.to, args.kind, args.body)
     out({"sent": True, "run": run, "from": frm, "to": args.to, "kind": args.kind})
+
+
+def cmd_reopen(args):
+    """The conductor's way to hand a lane more work, above all a lane already marked done: see reopen_lane."""
+    session = load_session()[0]
+    bus = get_bus(args)
+    bus.sync()
+    run = pick_run(bus, args)
+    if args.lane not in lane_names(bus, run):
+        raise FbError("run %s has no lane %s" % (run, args.lane))
+    if run_state(bus, run)["action"] in (STOP, FINISHED):
+        raise FbError("run %s is %s: resume it first" % (run, run_state(bus, run)["state"]))
+    frm = session["lane"] if session and session.get("run") == run else account_name(args)
+    did = {}
+
+    def mutate():
+        files = {}
+        did["did"] = reopen_lane(bus, run, args.lane, frm, args.body, files)
+        return files
+    bus.commit(mutate, "reopen(%s): %s" % (run, args.lane))
+    out({"run": run, "lane": args.lane, "did": did["did"]})
+
+
+def cmd_final_check(args):
+    """Record that the product was checked against the plan and nothing is left, so the run may close once every lane
+    is done or blocked."""
+    session = load_session()[0]
+    bus = get_bus(args)
+    bus.sync()
+    run = pick_run(bus, args)
+    by = "%s (%s)" % (session["lane"], session["account"]) if session and session.get("run") == run else account_name(args)
+    doc = {"at": now_iso(), "by": by, "note": str(args.note)[:2000]}
+    bus.commit(lambda: {"runs/%s/%s" % (run, FINAL_FILE): dumps(doc)}, "final-check(%s): %s" % (run, by))
+    out(dict(doc, run=run))
 
 
 def cmd_inbox(args):
@@ -3185,6 +4591,9 @@ def control_cmd(state, reason_default):
         bus = get_bus(args)
         if not bus.sync():
             raise FbError("no bus on this repo yet")
+        back_in = sorted(n[9:-5] for n in accounts_back_in(bus)) if state == "running" else []
+        if back_in:  # about accounts, not any one run, so it holds whichever run this goes on to pick or fails to
+            bus.commit(lambda: accounts_back_in(bus), "resume: accounts back in")
         cool = [r for r in list_runs(bus) if has_cooled_lane(bus, r)] if state == "running" and (args.all or not (args.run or load_session()[0])) else []
         if args.all and state == "running":
             runs = [r for r in list_runs(bus) if r in cool or bus.exists("runs/%s/STOP" % r) or bus.doc("runs/%s/control.json" % r).get("state") in ("paused", "draining", "stopping")]
@@ -3192,7 +4601,7 @@ def control_cmd(state, reason_default):
             runs = [r for r in list_runs(bus) if run_state(bus, r)["state"] not in ("finished", "stopped")]
         elif state == "running" and not args.run and not load_session()[0]:
             runs = [r for r in list_runs(bus) if r in cool or bus.doc("runs/%s/control.json" % r).get("state", "running") in TRANSITIONS["running"]]
-            if len(runs) != 1:
+            if len(runs) != 1 and (runs or not back_in):
                 raise FbError("%d runs could resume: pass --run or --all (%s)" % (len(runs), ", ".join(runs)))
         else:
             runs = [pick_run(bus, args)]
@@ -3201,6 +4610,8 @@ def control_cmd(state, reason_default):
         if state == "running" and args.all:
             cleared = bus.commit(lambda: {"STOP": None}, "resume: clear the stop on every run")
         result = {"state": state, "runs": moved, "unchanged": [r for r in runs if r not in moved]}
+        if back_in:
+            result["accounts_back_in"] = back_in
         if state == "running" and args.all:
             result["not_resumed_stopped"] = [r for r in list_runs(bus) if r not in runs and run_state(bus, r)["state"] == "stopped"]
         if state == "running":
@@ -3223,6 +4634,11 @@ def cmd_status(args):
         out({"bus": False, "note": "no bus on this repo yet"})
         return
     runs = [pick_run(bus, args)] if getattr(args, "run", None) else list_runs(bus)
+    for run in runs[-6:]:
+        look_at_prs(bus, run)
+    if bus.lock_handle is None and not bus.sync():  # gh ran with the checkout let go, so read it fresh
+        out({"bus": False, "note": "no bus on this repo yet"})
+        return
     if args.human:
         print(render_status(bus))
         return
@@ -3230,10 +4646,22 @@ def cmd_status(args):
     for run in runs:
         job = bus.doc("runs/%s/job.json" % run)
         report.append({"run": run, "goal": job.get("goal"), "where": job.get("where"), "autopilot": job.get("autopilot"), "state": run_state(bus, run)["state"],
-                       "main": main_view(bus, run), "lanes": lane_table(bus, run), "conductor": bus.doc("runs/%s/conductor.json" % run).get("holder"),
+                       "main": main_view(bus, run), "main_session": main_session(bus, run), "lanes": with_prs(bus, run), "conductor": bus.doc("runs/%s/conductor.json" % run).get("holder"),
+                       "stuck": stuck_records(bus, run, open_only=True), "fixer_kept_for": bus.doc("runs/%s/%s" % (run, FIXER_FILE)).get("account"),
                        "needs_human": [m["body"] for m in messages_for(bus, run, "human") if m.get("kind") == "needs-human"],
                        "takeovers": recent_takeovers(bus, run)})
-    out({"runs": report, "listeners": [dict(bus.doc("listeners/" + n), stale=age_minutes(bus.doc("listeners/" + n).get("at")) > 90) for n in bus.listdir("listeners")]})
+    dry = [{"account": n[:-5], "at": out_of_usage(bus, n[:-5])} for n in bus.listdir("accounts") if n.endswith(".json") and out_of_usage(bus, n[:-5])]
+    out({"runs": report, "out_of_usage": dry, "listeners": [dict(bus.doc("listeners/" + n), stale=age_minutes(bus.doc("listeners/" + n).get("at")) > 90) for n in bus.listdir("listeners")]})
+
+
+def with_prs(bus, run):
+    """lane_table with each lane's merged and open PR counts, or None for either when this machine has no count."""
+    prs, counted = pr_counts(bus, run)
+    rows = lane_table(bus, run)
+    for row in rows:
+        tally = prs.get(row["lane"], {"merged": 0, "open": 0}) if counted else {}
+        row.update(prs_merged=tally.get("merged"), prs_open=tally.get("open"), prs_at=counted)
+    return rows
 
 
 def cmd_report(args):
@@ -3269,6 +4697,39 @@ def cmd_prompt(args):
 
 def cmd_route(args):
     out(route(args.kind, args.paths or [], sensitive_globs(args.root), args.changes_verdicts, args.stalled))
+
+
+def cmd_prs(args):
+    """The lander's queue: the lane's open PRs and who merges them, without GraphQL."""
+    slug = pr_slug(args)
+    lane = args.lane or (load_session()[0] or {}).get("lane")
+    if not (isinstance(lane, str) and NAME_RE.match(lane)):
+        raise FbError("which lane? pass --lane")
+    base = args.base or default_branch()
+    out({"lane": lane, "base": base, "merge_by": merge_owner(slug, base), "prs": lane_queue(slug, lane, stuck_numbers())})
+
+
+def cmd_pr_wait(args):
+    """Wait on one PR's checks without tokens, the REST stand-in for `gh pr checks --watch`. Returns when its checks have
+    all finished, when it closes or merges, or at --seconds with state `pending`. A new push restarts the reading."""
+    slug = pr_slug(args)
+    end = time.time() + args.seconds
+    while True:
+        pr = gh_pages("repos/%s/pulls/%d" % (slug, args.number))[0]
+        head = (pr.get("head") or {}).get("sha")
+        if pr.get("merged_at"):
+            out({"pr": args.number, "state": "merged"})
+            return
+        if pr.get("state") != "open":
+            out({"pr": args.number, "state": "closed"})
+            return
+        if not (isinstance(head, str) and SHA_RE.match(head)):
+            raise FbError("PR %d has no head commit to read" % args.number)
+        checks = pr_checks(slug, head)
+        if checks["state"] != "pending" or time.time() >= end:
+            out(dict(checks, pr=args.number, sha=head, mergeable_state=pr.get("mergeable_state"), auto_merge=pr.get("auto_merge") is not None))
+            return
+        time.sleep(min(args.poll, max(0.0, end - time.time())))
 
 
 def cmd_check_diff(args):
@@ -3309,6 +4770,16 @@ def cmd_listen(args):
     listen_loop(args)
 
 
+def ci_backlog(slug):
+    """Queued workflow runs in the repo now, or None when GitHub can't say (no gh, an error): unknown never holds a lane."""
+    if CI_BACKLOG_MAX <= 0 or not slug or not shutil.which("gh"):
+        return None
+    try:
+        return int(json.loads(gh_json(["repos/%s/actions/runs?status=queued&per_page=1" % slug], timeout=30)).get("total_count"))
+    except (FbError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def cmd_poll(args):
     """One listener pass, for a routine that has no daemon: claims a lane and prints what to do, spending nothing else."""
     bus = get_bus(args)
@@ -3318,11 +4789,17 @@ def cmd_poll(args):
         print("NOTHING")
         return
     asked = {}
+    backlog = ci_backlog(repo_slug(bus.remote))
+    held_for_ci = backlog is not None and backlog > CI_BACKLOG_MAX
     for run in active_runs(bus):
-        conduct(bus, run, account, asked=asked)
+        report = conduct(bus, run, account, asked=asked)
         if run_state(bus, run)["action"] != GO:
             continue
-        lane = pick_lane(bus, run, account)
+        lane = pick_lane(bus, run, account, skip=report["freed"])
+        if lane and held_for_ci and lane != FIXER:
+            sys.stderr.write("holding lane %s: %d workflow runs queued (over %d); new PRs would only wait\n"
+                             % (lane, backlog, CI_BACKLOG_MAX))
+            continue
         if lane and claim_picked(bus, run, lane, account):
             print("LANE run=%s lane=%s\n" % (run, lane))
             print(lane_prompt(run, lane, account))
@@ -3338,13 +4815,211 @@ def hook_command(script, name):
     return 'P=python3; case "$OSTYPE" in msys*|cygwin*) P=${FB_PYTHON:-$(command -v py || echo python)};; esac; "$P" "%s" hook %s' % (script, name)
 
 
+def looks_secret(path):
+    return bool(SECRET_RE.search(path) or (SECRET_NAME_RE.search(path) and not SOURCE_RE.search(path)))
+
+
+def push_lane_branches(snap, session, lanes):
+    """Push this lane's own branches, fb/<run>/<lane>/..., that have commits no remote has: a subagent's slice in its
+    worktree is one, and is exactly what a replacement would otherwise rebuild. Under their own names and never forced, so
+    one that moved on the remote is left alone. One whose commits touch another lane's files or look like secrets stays here."""
+    prefix = "fb/%s/%s/" % (session["run"], session["lane"])
+    pushed, held = [], []
+    for row in snap(["for-each-ref", "--format=%(refname:short) %(upstream:track)", "refs/heads/" + prefix]).split("\n"):
+        branch, _, track = row.partition(" ")
+        if not branch.startswith(prefix) or not BRANCH_RE.match(branch) or "gone" in track:  # gone: merged and deleted, most likely
+            continue
+        if snap(["rev-list", "--count", branch, "--not", "--remotes"]) == "0":
+            continue
+        try:
+            main = "origin/" + session.get("base", "main")
+            base = snap(["merge-base", branch, main])
+            mine = [n for n in snap(["log", "--format=", "--name-only", "-z", "--no-renames", "--no-merges", "%s..%s" % (base, branch)]).split("\0") if n.strip()]
+            same = run_cmd(["git", "-c", "safe.directory=*", "diff", "--quiet", main, branch, "--"] + mine, cwd=snap.top, check=False, timeout=15, env=dict(os.environ, GIT_LITERAL_PATHSPECS="1"))
+            if mine and same.returncode == 0:
+                continue  # its files already read so on the base: squash-merged, and pushing it again would bring it back
+            every = [n for n in snap(["log", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=first-parent", "%s..%s" % (base, branch)]).split("\0") if n.strip()]
+            if any(looks_secret(n) for n in every) or not lanes or any(not may_touch(n, session["lane"], lanes) for n in mine):
+                held.append(branch)
+                continue
+            snap(["push", "-q", "--no-verify", "origin", "refs/heads/%s:refs/heads/%s" % (branch, branch)], timeout=60)
+            pushed.append(branch)
+        except FbError:
+            held.append(branch)
+    return pushed, held
+
+
+def save_snapshot(session, session_file, lanes, why="its account ran out of usage"):
+    """Put this lane's unfinished work on a branch of its own, for a replacement on another account who cannot read this
+    clone. Returns what happened, for the handoff. It spends no tokens and leaves the clone as it was: the snapshot is built
+    in a throwaway index, and status reads the real one, so a file hidden with --skip-worktree stays hidden. Only this lane's
+    own files go, since it is unreviewed, and each firing gets a new branch, so nothing can overwrite an earlier save.
+    Names go to update-index, which takes them literally: a file called * must not read as a pattern. The lane's own
+    branches with unpushed commits go up first, under their own names."""
+    git_dir = os.path.dirname(os.path.dirname(session_file))
+    top = os.path.dirname(git_dir)
+    plain = dict(os.environ, GIT_CONFIG_COUNT="0")  # this clone's own line endings, or every file would read as changed
+
+    def snap(args, timeout=15, env=plain, **kw):
+        return run_cmd(["git", "-c", "safe.directory=*", "-c", "core.longpaths=true", "--no-optional-locks"] + args, cwd=top, env=env, timeout=timeout, **kw).stdout.rstrip("\n")
+
+    snap.top = top
+    pushed, held = push_lane_branches(snap, session, lanes)
+    head = snap(["rev-parse", "--verify", "HEAD"])
+    saved, left = [], []
+    for entry in snap(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], timeout=45).split("\0"):
+        name = entry[3:]
+        if not name:
+            continue
+        full = os.path.join(top, name)
+        apart = os.path.isdir(full) and not os.path.islink(full)  # a nested repo or a submodule: only a pointer could go up
+        too_big = os.path.isfile(full) and os.path.getsize(full) > WIP_MAX_BYTES
+        if apart or name.endswith("/") or "�" in name or too_big or looks_secret(name) or not (lanes and may_touch(name, session["lane"], lanes)):
+            left.append(name)
+        else:
+            saved.append(name)
+    notes = []
+    if snap(["rev-list", "--count", "--branches", "--not", "--remotes", head]) != "0":
+        notes.append("Other local branches there have commits that were never pushed.")
+    if snap(["worktree", "list", "--porcelain"]).count("worktree ") > 1:
+        notes.append("It has other worktrees, such as a subagent's, and none of them was looked at.")
+    if any(os.path.exists(os.path.join(git_dir, marker)) for marker in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD")):
+        notes.append("It was in the middle of a rebase or merge, so this is not all of that work, and it may hold conflict markers.")
+    result = {"branch": None, "left": left, "notes": notes, "pushed": pushed, "held": held}
+    pushed = bool(snap(["branch", "-r", "--contains", head]))
+    if pushed and not saved:
+        return result
+    parent, suspect = head, []
+    if not pushed:  # every commit, not the net change: a secret added and then removed is still in the history
+        try:
+            base = snap(["merge-base", head, "origin/" + session.get("base", "main")])
+        except FbError:
+            raise FbError("its branch shares no history with origin/%s, so its commits could not be checked for secrets" % session.get("base", "main"))
+        suspect = sorted(set(n for n in snap(["log", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=first-parent", "%s..%s" % (base, head)]).split("\0") if n.strip() and looks_secret(n.strip())))
+        if suspect:  # so the history cannot go, but the work can
+            parent = base
+            result["left"] = left + suspect
+            notes.append("Its unpushed commits touch files that look like secrets, so they did not go up as they are: anything on a snapshot branch is squashed into one commit without those files.")
+    folder = tempfile.mkdtemp(prefix="fb-wip-")
+    try:
+        env = dict(plain, GIT_INDEX_FILE=os.path.join(folder, "index"))
+        snap(["read-tree", head], env=env)
+        if suspect:
+            snap(["reset", "-q", base, "--pathspec-from-file=-", "--pathspec-file-nul"], env=dict(env, GIT_LITERAL_PATHSPECS="1"), stdin_text="\0".join(suspect))
+        if saved:
+            snap(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], timeout=45, env=env, stdin_text="\0".join(saved) + "\0")
+        tree = snap(["write-tree"], env=env)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    sha = parent
+    if tree != snap(["rev-parse", parent + "^{tree}"]):
+        who = ["-c", "user.name=fast-builder", "-c", "user.email=fast-builder@noreply.local"]
+        sha = snap(who + ["commit-tree", tree, "-p", parent, "-m", "wip: %s stopped when %s" % (session["lane"], why)])
+    elif pushed or suspect:
+        return result  # staged and then undone, or commits of nothing but secrets: nothing here that the remote lacks
+    branch = "fast-builder/wip/%s/%s/%s-%s" % (session["run"], session["lane"], session["account"], utcnow().strftime("%Y%m%dT%H%M%SZ"))
+    snap(["push", "-q", "--no-verify", "origin", "%s:refs/heads/%s" % (sha, branch)], timeout=45)  # never --force
+    result["branch"] = branch
+    return result
+
+
+def snapshot_note(account, saved, heading=None):
+    """The part of a handoff that says what a replacement has to go on, and exactly what it does not have."""
+    lines = ["", "", "## %s" % (heading or "%s ran out of usage at %s" % (account, now_iso())), ""]
+    if saved.get("pushed"):
+        lines.append("Its lane branches that no remote had are pushed now, under their own names: %s." % ", ".join("`%s`" % b for b in saved["pushed"][:WIP_NAMES_SHOWN]))
+    if saved.get("held"):
+        lines.append("Its lane branches still only on that computer, because their commits touch another lane's files or files that look like secrets, share no history with the base, or would not push: %s." % ", ".join("`%s`" % b for b in saved["held"][:WIP_NAMES_SHOWN]))
+    if saved.get("failed"):
+        lines.append("Its unfinished work could not be pushed: %s. Anything uncommitted or unpushed is still in its clone." % saved["failed"])
+    elif saved.get("branch"):
+        lines.append("Its work, limited to this lane's files, is on `%s`. Nobody has reviewed it, and it is a snapshot of whatever was there, so check it builds before you trust it. Start from it with `git fetch origin %s && git switch -c LANE-BRANCH FETCH_HEAD`." % (saved["branch"], saved["branch"]))
+    else:
+        lines.append("There is no snapshot branch, because nothing could be saved beyond what is already pushed.")
+    if saved.get("left"):
+        names = [re.sub(r"[^\w./ -]", "?", name)[:120] for name in saved["left"][:WIP_NAMES_SHOWN]]
+        more = len(saved["left"]) - len(names)
+        lines.append("Not saved, so still only on that computer, because they are another lane's, look like secrets, are very large or are separate repos: %s%s." % (", ".join(names), " and %d more" % more if more > 0 else ""))
+    lines += saved.get("notes", [])
+    return "\n".join(lines) + "\n"
+
+
+def already_told(bus, run, lane, account):
+    """Whether the handoff already covers this account's latest loss of this lane. By the loss and not by any old note: an
+    account can get a lane back, and leave new work the second time."""
+    doc = bus.doc("runs/%s/freed/%s.json" % (run, lane))
+    told, lost = doc.get("told"), doc.get("lost")
+    return isinstance(told, dict) and account in told and told[account] == (lost.get(account) if isinstance(lost, dict) else None)
+
+
+def hook_stop_failure(payload):
+    """StopFailure: this account has run out, so a replacement should not have to wait out the silence. It runs with no
+    tokens, which is why it can do this after the lane no longer can. If it fails, going quiet still frees the lane. A
+    session file outlives its run and any session can sit in this clone, so nothing happens unless the bus agrees this
+    clone's session holds the lane, and this is the session the guard first saw there. A subagent's failure is not its
+    lead's."""
+    if payload.get("error") not in OUT_OF_USAGE_ERRORS or payload.get("agent_id"):
+        return
+    session, session_file = load_session(payload.get("cwd") or os.getcwd())
+    if not session or session.get("claude_session") not in (None, payload.get("session_id")):
+        return
+    run, lane, account = session["run"], session["lane"], session["account"]
+    bus = Bus(session["remote"], account)
+    bus.lock_seconds = STOP_FAILURE_LOCK_SECONDS  # a listener's pass holds it a while, and nothing else will free this lane soon
+    if not bus.sync() or run_state(bus, run)["action"] == FINISHED:
+        return
+    claim, beat = bus.doc("runs/%s/claims/%s.json" % (run, lane)), beat_of(bus, run, lane)
+    mine = holds_claim(claim, session)
+    if not mine and (claim.get("account") == account or already_told(bus, run, lane, account)):
+        return  # a session this account has moved past, or the same news about this lane a second time
+    lost = bus.doc("runs/%s/freed/%s.json" % (run, lane)).get("lost")
+    if not mine and not (beat.get("note") == "freed: %s went quiet" % account or (isinstance(lost, dict) and account in lost)):
+        return
+    saved = None
+    if not mine or beat.get("status") in LIVE_BEATS:
+        bus.release()  # a large push should not keep this account's other lanes off the bus
+        try:
+            saved = save_snapshot(session, session_file, read_json(os.path.join(os.path.dirname(session_file), "lanes.json")))
+        except Exception as exc:  # whatever is wrong with the lane's files, it still has to move on, and lanes.json came off the bus
+            saved = {"failed": str(exc)[:200]}
+
+    # The reset time, if the event carries the CLI's words. Not the model's: its last message may quote some other limit.
+    limit = usage_limit("\n".join(v for k, v in payload.items() if isinstance(v, str) and k not in ("last_assistant_message", "cwd", "transcript_path")))
+
+    def mutate():
+        files = dry_files(bus, account, limit)
+        now_claim, now_beat = bus.doc("runs/%s/claims/%s.json" % (run, lane)), beat_of(bus, run, lane)
+        freeing = holds_claim(now_claim, session) and now_beat.get("status") in LIVE_BEATS
+        if freeing:
+            reason = "freed: %s ran out of usage" % account
+            files.update(lost_lane(bus, run, lane, account))
+            files["runs/%s/claims/%s.json" % (run, lane)] = None
+            files["runs/%s/beats/%s.json" % (run, lane)] = dumps({"at": now_iso(), "status": "open", "account": None, "note": reason})
+            add_message(files, run, account, "all", "note", "Lane %s %s." % (lane, reason))
+        first_word = not out_of_usage(bus, account)
+        if saved is not None and (freeing or not already_told(bus, run, lane, account)):  # the plugin's hook and a repo's can both fire
+            handoff = "runs/%s/handoffs/%s.md" % (run, lane)
+            files[handoff] = (bus.read(handoff) or "") + snapshot_note(account, saved)
+            rel = "runs/%s/freed/%s.json" % (run, lane)
+            doc = json.loads(files[rel]) if rel in files else bus.doc(rel)
+            told = doc.get("told") if isinstance(doc.get("told"), dict) else {}
+            lost = doc.get("lost") if isinstance(doc.get("lost"), dict) else {}
+            files[rel] = dumps(dict(doc, told=dict(told, **{account: lost.get(account)})))
+            if now_claim.get("account") not in (None, account):
+                add_message(files, run, account, lane, "note", "%s left unfinished work on this lane when it ran out of usage. The lane's handoff says where." % account)
+        if main_session(bus, run)["account"] == account and first_word:
+            add_message(files, run, account, "human", "needs-human", "%s ran out of usage, and it holds the main session of %s. Continue from another account with status and the plan on the bus." % (account, run))
+        return files
+    bus.commit(mutate, "out of usage(%s): %s" % (run, account))
+
+
 def cmd_hook(args):
     try:
         payload = json.load(sys.stdin)
     except ValueError:
         payload = {}
     try:
-        {"guard": hook_guard, "stop": hook_stop, "session-start": hook_session_start}[args.event](payload)
+        {"guard": hook_guard, "stop": hook_stop, "session-start": hook_session_start, "stop-failure": hook_stop_failure}[args.event](payload)
     except Exception:  # a hook failing must never take a working session down with it
         pass
 
@@ -3412,7 +5087,7 @@ def cmd_install_repo(args):
     settings = read_json(settings_path) or {}
     hooks = settings.setdefault("hooks", {})
 
-    def wire(event, matcher, name):
+    def wire(event, matcher, name, timeout=None):
         command = hook_command("$CLAUDE_PROJECT_DIR/.claude/fast-builder/fb.py", name)
         rows = hooks.setdefault(event, [])
         older = 'python3 "$CLAUDE_PROJECT_DIR/.claude/fast-builder/fb.py" hook %s' % name
@@ -3420,13 +5095,14 @@ def cmd_install_repo(args):
             row["hooks"] = [h for h in row.get("hooks", []) if h.get("command") != older]
         rows[:] = [row for row in rows if row["hooks"]]
         if not any(h.get("command") == command for row in rows for h in row.get("hooks", [])):
-            entry = {"hooks": [{"type": "command", "command": command, "onFailure": "continue"}]}  # see hooks.json
+            entry = {"hooks": [dict({"type": "command", "command": command, "onFailure": "continue"}, **({"timeout": timeout} if timeout else {}))]}  # see hooks.json
             if matcher:
                 entry["matcher"] = matcher
             rows.append(entry)
 
     wire("PreToolUse", GUARD_MATCHER, "guard")
     wire("Stop", None, "stop")
+    wire("StopFailure", STOP_FAILURE_MATCHER, "stop-failure", 300)
     write_file(settings_path, dumps(settings))
     written = [".claude/fast-builder/fb.py", ".claude/settings.json"]
     for path in sorted(globlib.glob(os.path.join(HERE, "..", "agents", "*.md"))):
@@ -3476,6 +5152,8 @@ def build_parser():
     p.add_argument("--code", help="short repo code for the plan's file name, such as HPH")
     p.add_argument("--base")
     p.add_argument("--lane-model", default="opus")
+    p.add_argument("--lane-cap", type=int, choices=range(1, 21), metavar="N", help="most lanes one account may hold (default %d)" % DEFAULT_LANE_CAP)
+    p.add_argument("--fixer-account", help="the account the fixer lane is kept for (default: whichever takes it first)")
     p.add_argument("--dir")
     p.add_argument("--today", help="YYYY-MM-DD")
 
@@ -3509,6 +5187,28 @@ def build_parser():
     p.add_argument("--note")
     p.add_argument("--exit-code", action="store_true")
 
+    p = add("stuck", cmd_stuck, help="hand a PR this lane is stuck on to the fixer lane, and carry on")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--kind", choices=STUCK_KINDS, required=True)
+    p.add_argument("--reason", required=True, help="what is wrong and what was tried")
+    p.add_argument("--attempts", type=int, default=1)
+
+    p = add("stuck-list", cmd_stuck_list, help="the PRs handed to the fixer lane, and who hit and took each")
+    p.add_argument("--run")
+    p.add_argument("--all", action="store_true", help="resolved ones too")
+
+    p = add("stuck-take", cmd_stuck_take, help="fixer lane: take a stuck PR over")
+    p.add_argument("--pr", type=int, required=True)
+
+    p = add("stuck-widen", cmd_stuck_widen, help="fixer lane: borrow more of a stuck PR's lane's files")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--path", action="append", required=True)
+
+    p = add("stuck-done", cmd_stuck_done, help="resolve a stuck PR: merged, returned to its lane, or closed")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--outcome", choices=STUCK_OUTCOMES, required=True)
+    p.add_argument("--note")
+
     p = add("lane-state", cmd_lane_state, help="set this lane's status")
     p.add_argument("status", choices=["working", "blocked", "done", "stopped"])
     p.add_argument("--note")
@@ -3520,12 +5220,30 @@ def build_parser():
     p.add_argument("--poll", type=float, default=30)
     p.add_argument("--until-resumed", action="store_true")
 
+    p = add("prs", cmd_prs, help="a lane's open PRs and who merges them (REST)")
+    p.add_argument("--lane")
+    p.add_argument("--base")
+
+    p = add("pr-wait", cmd_pr_wait, help="wait on one PR's checks without tokens (REST)")
+    p.add_argument("number", type=int)
+    p.add_argument("--seconds", type=float, default=540)
+    p.add_argument("--poll", type=float, default=60)
+
     p = add("send", cmd_send, help="message a lane, all, conductor or human")
     p.add_argument("--run")
     p.add_argument("--to", required=True)
     p.add_argument("--kind", default="note", choices=["note", "request", "blocker", "decision", "needs-human", "answer"])
     p.add_argument("--body", required=True)
     p.add_argument("--from", dest="frm")
+
+    p = add("reopen", cmd_reopen, help="hand a lane more work, restarting it if it was marked done")
+    p.add_argument("--run")
+    p.add_argument("--lane", required=True)
+    p.add_argument("--body", required=True)
+
+    p = add("final-check", cmd_final_check, help="record that the product meets the plan, so the run may close")
+    p.add_argument("--run")
+    p.add_argument("--note", required=True)
 
     p = add("inbox", cmd_inbox, help="read messages")
     p.add_argument("--run")
@@ -3591,6 +5309,8 @@ def build_parser():
         pair.add_argument("--" + name, dest=name, action="store_true", default=None)
         pair.add_argument("--no-" + name, dest=name, action="store_false", default=None)
     p.add_argument("--routine-id", help="this account's listener routine, so the daemon can start cloud lanes")
+    p.add_argument("--max-local-lanes", type=int, metavar="N", help="most local lanes this OS user runs at once, across repos (default %d, 0 for no limit)" % DEFAULT_MAX_LOCAL_LANES)
+    p.add_argument("--max-load-per-cpu", type=float, metavar="X", help="start no local lane while the 5-minute load is over X per core (default %s, 0 for no limit)" % LOAD_PER_CPU)
     p.add_argument("--dry-run", action="store_true")
 
     p = add("listen-uninstall", listen_uninstall, help="remove the listener")
@@ -3599,7 +5319,7 @@ def build_parser():
 
     p = sub.add_parser("hook", help="called by the plugin's hooks")
     p.set_defaults(func=cmd_hook)
-    p.add_argument("event", choices=["guard", "stop", "session-start"])
+    p.add_argument("event", choices=["guard", "stop", "session-start", "stop-failure"])
 
     p = add("routine-check", cmd_routine_check, help="prove the daemon can reach a routine")
     p.add_argument("--routine-id", required=True)
