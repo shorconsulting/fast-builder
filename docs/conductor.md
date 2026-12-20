@@ -11,6 +11,7 @@ Most of the role needs no model, and runs as code inside `fb.py tick`, `fb.py po
 - closes the run when every lane is done or blocked and the product has been checked against the plan: before that it
   reopens the steward lane, once, to make that check (`fb.py final-check` records it). If the steward finishes without
   recording it, the run closes anyway and a person is told,
+- tells a person when the lease moves, with one `takeover` message,
 - reads the base branch's checks about every 5 minutes into `main.json`, tells all lanes when main changes, and posts one
   `needs-human` if it stays red over 2 hours,
 - keeps a lane from going back to the account that just lost it to going quiet, for 3 hours, and posts one `needs-human`

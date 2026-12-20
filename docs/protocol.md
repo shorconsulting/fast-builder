@@ -26,6 +26,10 @@ If a repo's rulesets restrict branch creation, allow `fast-builder/**`.
    `prompt`, to paste. (`claude --cloud` is not used: it needs a real terminal, and can stop at interactive dialogs.)
 5. Each lane loops on `tick`. A lane stuck on a PR hands it to the `fixer` lane with `stuck` and goes on. The conductor frees quiet lanes, watches main, reopens lanes with more work, and closes the
    run once every lane is done or blocked and the steward has checked the product against the plan.
+6. A freed lane's beat keeps `freed_from`. The next claim turns it into `took_from`, and `join` replaces that with one
+   `takeover` message to a person and puts how to open the session in the claim's `open`. So a lane that never starts is
+   no takeover, and neither is an account retaking its own lane. A `takeover` is news, not a request, so it stays out of
+   "Waiting on a person".
 
 ## Who gets a lane
 
